@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import threading
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import urllib.request
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +22,23 @@ SPEC.loader.exec_module(PROBE)
 
 
 class LoadSoakTest(unittest.TestCase):
+    def test_capacity_alarm_oracle_fits_query_limit_and_exposes_missing_ids(self):
+        ids = [str(uuid.UUID(int=i)) for i in range(9120)]
+        missing = ids[-1]
+
+        def clickhouse(url, body, headers):
+            if len(body) > 262144:
+                return 400, {"error": "query too large"}
+            requested = re.findall(r"'([0-9a-f-]{36})'", body.decode())
+            return 200, "\n".join(ident for ident in requested if ident != missing)
+
+        with patch.dict(PROBE.os.environ, PIPELINE_CK_AUTH="fixture:fixture"):
+            with patch.object(PROBE, "http", side_effect=clickhouse):
+                self.assertEqual(set(ids[:-1]), PROBE.clickhouse_alarm_ids(ids))
+            with patch.object(PROBE, "http", side_effect=[(200, ids[0]), (503, {})]):
+                with self.assertRaisesRegex(RuntimeError, "503"):
+                    PROBE.clickhouse_alarm_ids(ids)
+
     def test_http_clients_reuse_trust_setup_without_sharing_threads_or_trust_modes(self):
         with patch.object(PROBE, "http_clients", threading.local()):
             verified = PROBE.http_opener(False)

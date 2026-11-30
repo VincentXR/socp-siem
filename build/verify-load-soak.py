@@ -802,6 +802,30 @@ def drain(expected, timeout=600):
     raise RuntimeError("pipeline did not drain: " + json.dumps(last))
 
 
+def clickhouse_alarm_ids(alarm_ids):
+    found = set()
+    # All 9,120 UUIDs in the canonical capacity plan would exceed ClickHouse's
+    # default 256 KiB SQL limit in a single IN list.
+    for start in range(0, len(alarm_ids), 512):
+        literals = ",".join(
+            "'" + ident.replace("\\", "\\\\").replace("'", "\\'") + "'"
+            for ident in alarm_ids[start:start + 512]
+        )
+        query = ("SELECT DISTINCT alarm_id FROM alert_agg.alarm_detail "
+                 f"WHERE tenant_id='default' AND alarm_id IN ({literals}) FORMAT TabSeparated")
+        code, data = http(
+            os.environ.get("PIPELINE_CK", "http://127.0.0.1:8123") + "/",
+            query.encode(),
+            {"Authorization": "Basic " + base64.b64encode(os.environ["PIPELINE_CK_AUTH"].encode()).decode()},
+        )
+        if code != 200:
+            raise RuntimeError("ClickHouse reconciliation HTTP " + str(code))
+        if not isinstance(data, str):
+            raise RuntimeError("ClickHouse reconciliation expected TabSeparated alarm IDs")
+        found.update(data.splitlines())
+    return found
+
+
 def reconcile():
     rows = db.execute(
         "select id,n,kind,host,msg,src_ip from events where ack=1"
@@ -865,20 +889,8 @@ def reconcile():
         f"select source_alert_id||E'\t'||id from t_alarm where trigger_event_id like '{RUN}-%' and rule_id in ('AUTH-PRIVESC','LATERAL-RDP')",
     ).splitlines()
     alert_ids = [s.split("\t")[0] for s in actual_alerts]
-    sql_ids = ",".join(("'" + s.split("\t")[1] + "'" for s in actual_alerts))
-    ck_ids = []
-    if sql_ids:
-        code, data = http(
-            os.environ.get("PIPELINE_CK", "http://127.0.0.1:8123") + "/",
-            f"select distinct alarm_id from alert_agg.alarm_detail where tenant_id='default' and alarm_id in ({sql_ids}) FORMAT TabSeparated".encode(),
-            {
-                "Authorization": "Basic "
-                + base64.b64encode(os.environ["PIPELINE_CK_AUTH"].encode()).decode()
-            },
-        )
-        if code != 200:
-            raise RuntimeError("ClickHouse reconciliation HTTP " + str(code))
-        ck_ids = data.splitlines() if isinstance(data, str) else []
+    alarm_row_ids = [s.split("\t")[1] for s in actual_alerts]
+    ck_ids = clickhouse_alarm_ids(alarm_row_ids)
     checks = {
         "kafkaExactIds": set(kafka_seen) == expected and (not kafka_bad),
         "journalExactIds": set(actual_j) == expected
@@ -890,8 +902,7 @@ def reconcile():
         and (not bad_os),
         "alarmExactIds": set(alert_ids) == set(expected_alerts)
         and len(alert_ids) == len(expected_alerts),
-        "clickhouseExactAlarms": set(ck_ids)
-        == {s.split("\t")[1] for s in actual_alerts},
+        "clickhouseExactAlarms": ck_ids == set(alarm_row_ids),
     }
     result = {
         "checks": checks,

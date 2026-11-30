@@ -147,18 +147,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
 
-      - name: Verify generated SOAR OpenAPI SDK
-        run: python3 build/verify-openapi-sdk.py --output .cache/evidence/openapi-sdk
-
-      - name: Upload OpenAPI SDK evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: soar-openapi-sdk-evidence
-          path: .cache/evidence/openapi-sdk/
-          include-hidden-files: true
-          if-no-files-found: ignore
-
       - name: Package backend JARs for E2E jobs
         run: |
           tar -czf backend-slice-jars.tgz \
@@ -199,6 +187,18 @@ jobs:
       - name: Install frontend deps (pnpm frozen lockfile)
         run: pnpm install --frozen-lockfile
         working-directory: frontend
+      - name: Verify generated SOAR OpenAPI SDK
+        run: python3 build/verify-openapi-sdk.py --output .cache/evidence/openapi-sdk
+
+      - name: Upload OpenAPI SDK evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: soar-openapi-sdk-evidence
+          path: .cache/evidence/openapi-sdk/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
       - name: Test frontend API contracts and components
         run: pnpm test
         working-directory: frontend/apps/workbench
