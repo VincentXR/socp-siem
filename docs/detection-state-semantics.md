@@ -106,6 +106,12 @@ Every canonical Kafka position gets a durable `t_detection_route_source`
 receipt. The first business event materializes its bounded routing outbox;
 producer retries that place the same `source_event_id` at another source
 offset create another source receipt but reuse the existing delivery identity.
+The source consumer can persist up to 32 new records from one partition and
+tenant in one transaction, in source order. It checks both receipt and
+delivery history before doing so. Replays, mixed tenants, repeated business
+IDs and malformed records use the existing per-record path. A conflicting
+insert rolls back the batch. The consumer commits the poll's Kafka offsets
+after every partition's database writes have committed.
 Source receipts default to 30-day retention, published route outbox rows to
 seven days, and failed routing evidence to 90 days. These are bounded
 idempotency/evidence horizons rather than unbounded in-memory caches.

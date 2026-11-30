@@ -1,11 +1,15 @@
 package com.socp.detect.web.routing;
 
+import com.socp.detect.web.persistence.repository.DetectionRouteSourceRepository;
 import com.socp.platform.test.MiddlewareImages;
 import com.socp.platform.tenant.context.TenantContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterUtils;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -40,6 +44,50 @@ class DetectionRouteOutboxPostgresTest extends DetectionRouteOutboxPublisherPers
     }
 
     @Autowired private DataSource dataSource;
+
+    @Test
+    void sourcePositionMissProbesUniqueIndexWhenTenantStatisticsAreStale() throws Exception {
+        String lookup = DetectionRouteSourceRepository.class.getMethod(
+                        "findByTenantIdAndSourceTopicAndSourcePartitionAndSourceOffset",
+                        String.class, String.class, int.class, long.class)
+                .getAnnotation(Query.class).value();
+        String insert = """
+                insert into t_detection_route_source (id, tenant_id, source_event_id, source_topic,
+                    source_partition, source_offset, routing_version, plan_version, delivery_count, status, created_at)
+                select md5(? || i), ?, i::text, ?, 0, i, 'v2', 'p', 1, 'ROUTED', now()
+                from generate_series(1, 3000) i
+                """;
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try (var statement = connection.createStatement();
+                 var seed = connection.prepareStatement(insert)) {
+                for (String tenant : java.util.List.of("historic", "recent")) {
+                    seed.setString(1, tenant);
+                    seed.setString(2, tenant);
+                    seed.setString(3, tenant);
+                    seed.executeUpdate();
+                    if (tenant.equals("historic")) statement.execute("analyze t_detection_route_source");
+                }
+                // Bind by name so this still exercises the production query if its predicates move.
+                var params = new MapSqlParameterSource()
+                        .addValue("sourceTopic", "recent").addValue("sourcePartition", 0)
+                        .addValue("sourceOffset", 4000L).addValue("tenantId", "recent");
+                var parsed = NamedParameterUtils.parseSqlStatement(lookup);
+                String sql = NamedParameterUtils.substituteNamedParameters(parsed, params);
+                try (var explain = connection.prepareStatement("explain (analyze, buffers) " + sql)) {
+                    Object[] values = NamedParameterUtils.buildValueArray(parsed, params, null);
+                    for (int i = 0; i < values.length; i++) explain.setObject(i + 1, values[i]);
+                    try (var rows = explain.executeQuery()) {
+                        var plan = new StringBuilder();
+                        while (rows.next()) plan.append(rows.getString(1)).append('\n');
+                        assertTrue(plan.toString().contains("uk_detection_route_source_position"), plan::toString);
+                    }
+                }
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
 
     // The batch limit depends on PostgreSQL's locking CTE semantics; H2 does
     // not model the same UPDATE behavior. Keep these assertions on the production dialect.

@@ -24,6 +24,26 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
 class RuleEngineAtomicBatchTest {
+    @Test void emptyCandidateReceiptsPreserveSuppressionPolicyAndReloadedRuleVersions() throws Exception {
+        var sink = new Sink();
+        try (var suppressor = new Suppressor(Duration.ofMinutes(1));
+             var engine = new RuleEngine(List.of(rule()), List.of(sink), suppressor,
+                     com.socp.rule.engine.RuleProcessingObserver.NOOP, RuleExecutionScope.NOOP,
+                     null, Map.of("threshold", "deployed-v1"))) {
+            engine.start();
+            engine.ingestBatchAndAwait(batch(0, 1), null, null).get(5, TimeUnit.SECONDS);
+            engine.reload(List.of());
+            engine.ingestBatchAndAwait(batch(1, 2), null, null).get(5, TimeUnit.SECONDS);
+            assertEquals(Map.of("threshold", "deployed-v1"), sink.committed.getFirst().ruleVersions());
+            assertEquals(Map.of(), sink.committed.getLast().ruleVersions());
+            for (var receipt : sink.committed) {
+                assertEquals(List.of(), receipt.alerts());
+                assertEquals(new DetectionResult.SuppressionDecision("WINDOW", 0, 0, List.of()),
+                        receipt.suppression());
+            }
+        }
+    }
+
     @Test void queuedAtomicBatchesShareOneCommitAndPublishAllPositionsBeforeAnyCompletion() throws Exception {
         var commits = new java.util.concurrent.atomic.AtomicInteger();
         var positions = new java.util.concurrent.atomic.AtomicInteger();

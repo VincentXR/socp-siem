@@ -12,7 +12,7 @@ import java.util.Map;
  * {"Event":{"EventData":{"CommandLine":"...","Image":"C:\\...","ProcessId":"1234","User":"...","SourceIp":"1.2.3.4"},...}}
  * </pre>
  */
-public final class SysmonParser implements EventParser {
+public final class SysmonParser implements JsonObjectParser {
 
     private static final com.fasterxml.jackson.databind.ObjectMapper MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
 
@@ -32,6 +32,11 @@ public final class SysmonParser implements EventParser {
         } catch (Exception e) {
             return null; // 非 JSON，交下一个
         }
+        return parseObject(root);
+    }
+
+    @Override
+    public Map<String, String> parseObject(Map<String, Object> root) {
         Object evtObj = root.get("Event");
         if (!(evtObj instanceof Map<?, ?> evt)) {
             return null;

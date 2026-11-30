@@ -31,7 +31,7 @@ public class IngestionOutboxAdminService {
     @Transactional(readOnly = true)
     public List<DeadOutboxRecord> dead() {
         String tenant = TenantContext.require();
-        return repository.findTop100ByTenantIdAndStatusOrderByUpdatedAtAsc(tenant, "DEAD")
+        return repository.findDeadForTenant(tenant)
                 .stream().map(this::view).toList();
     }
 

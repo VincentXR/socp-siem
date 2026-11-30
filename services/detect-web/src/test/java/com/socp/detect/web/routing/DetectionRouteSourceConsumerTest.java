@@ -52,6 +52,29 @@ class DetectionRouteSourceConsumerTest {
     }
 
     @Test
+    void batchFailureLeavesThePollUncommittedAndReplayRetriesEveryBoundedGroup() {
+        var routes = mock(DetectionRouteOutboxService.class);
+        var session = session();
+        var source = source(routes);
+        var records = java.util.stream.IntStream.range(0, 34)
+                .mapToObj(i -> new ConsumerRecord<>("canonical-test", 0, i, "key", "value")).toList();
+        var first = records.subList(0, 32);
+        var last = records.subList(32, 34);
+        when(routes.tryRouteNewBatch(first)).thenReturn(true);
+        when(routes.tryRouteNewBatch(last)).thenThrow(new IllegalStateException("commit failed")).thenReturn(true);
+        var poll = new ConsumerRecords<>(Map.of(PARTITION, records));
+        assertThrows(IllegalStateException.class, () -> source.routePoll(session, poll));
+        verify(session, never()).commitSync(any(Map.class));
+        source.routePoll(session, poll);
+        var order = inOrder(routes, session);
+        order.verify(routes).tryRouteNewBatch(first);
+        order.verify(routes).tryRouteNewBatch(last);
+        order.verify(routes).tryRouteNewBatch(first);
+        order.verify(routes).tryRouteNewBatch(last);
+        order.verify(session).commitSync(Map.of(PARTITION, new OffsetAndMetadata(34)));
+    }
+
+    @Test
     void failedMiddleRecordLeavesEntirePollReplayableAndNeverSkipsIt() {
         DetectionRouteOutboxService routes = mock(DetectionRouteOutboxService.class);
         Consumer<String, String> session = session();

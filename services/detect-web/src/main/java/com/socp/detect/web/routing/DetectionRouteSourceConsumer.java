@@ -120,10 +120,20 @@ public class DetectionRouteSourceConsumer {
      */
     void routePoll(Consumer<String, String> current, ConsumerRecords<String, String> records) {
         Map<TopicPartition, OffsetAndMetadata> completed = new java.util.HashMap<>();
-        for (var record : records) {
-            routes.route(record.topic(), record.partition(), record.offset(), record.value());
-            completed.put(new TopicPartition(record.topic(), record.partition()),
-                    new OffsetAndMetadata(record.offset() + 1));
+        for (var partition : records.partitions()) {
+            var partitionRecords = records.records(partition);
+            for (int start = 0; start < partitionRecords.size(); start += DetectionRouteOutboxService.MAX_SOURCE_BATCH) {
+                var batch = partitionRecords.subList(start,
+                        Math.min(start + DetectionRouteOutboxService.MAX_SOURCE_BATCH, partitionRecords.size()));
+                if (batch.size() == 1 || !routes.tryRouteNewBatch(batch)) {
+                    for (var record : batch) {
+                        routes.route(record.topic(), record.partition(), record.offset(), record.value());
+                    }
+                }
+            }
+            if (!partitionRecords.isEmpty()) {
+                completed.put(partition, new OffsetAndMetadata(partitionRecords.getLast().offset() + 1));
+            }
         }
         if (!completed.isEmpty()) current.commitSync(completed);
     }
