@@ -13,71 +13,9 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
-public interface IngestionOutboxRepository extends TenantScopedRepository<IngestionOutboxEvent, String> {
+public interface IngestionOutboxRepository extends TenantScopedRepository<IngestionOutboxEvent, String>, IngestionOutboxSelection {
     List<IngestionOutboxEvent> findByTenantId(String tenantId);
     Optional<IngestionOutboxEvent> findByIdAndTenantId(String id, String tenantId);
-    // Preserve the composite identity lookup for tenants missing from statistics;
-    // PostgreSQL evaluates this scalar tenant once as an InitPlan.
-    @Query(value = "select e.*, payload.stored_payload from t_ingestion_outbox e "
-            + "left join t_ingestion_outbox_payload payload on payload.id=e.id "
-            + "where e.tenant_id = (select cast(:tenantId as varchar)) and e.event_id in (:eventIds)", nativeQuery = true)
-    List<IngestionOutboxEvent> findByTenantIdAndEventIdIn(@Param("tenantId") String tenantId,
-                                                       @Param("eventIds") Collection<String> eventIds);
-
-    @org.springframework.data.jpa.repository.QueryHints(
-            @jakarta.persistence.QueryHint(name = "jakarta.persistence.query.timeout", value = "5000"))
-    // Deduplicate pending keys in the covering index before expanding their first 16
-    // sequence positions. Rank only selected keys, then fetch at most 200 payloads.
-    // The ID tie-break keeps legacy duplicate sequences within the same limits.
-    // Scalar statuses avoid estimated-empty global scans while stats lag.
-    // Match V21's active-index predicate without using stale status-frequency
-    // estimates to collapse key membership/ownership probes into global scans.
-    // Retain blocker order with OFFSET 0 so EXISTS uses the covering key index
-    // instead of repeatedly filtering retained payloads or choosing a heap scan.
-    @Query(value = """
-            with first_pending as (
-                select distinct on (tenant_id, routing_key)
-                       id, tenant_id, routing_key, next_attempt_at, sequence_no
-                from t_ingestion_outbox
-                where coalesce(status,'') <> 'PUBLISHED' and status = 'PENDING'
-                order by tenant_id, routing_key, sequence_no, id
-            ), heads as (
-                select head.id as head_id, head.tenant_id, head.routing_key,
-                       head.next_attempt_at as head_due, head.sequence_no as head_sequence
-                from first_pending head
-                where head.next_attempt_at <= :now
-                  and not exists (
-                      select 1 from t_ingestion_outbox blocker
-                      where blocker.tenant_id = head.tenant_id and blocker.routing_key = head.routing_key
-                        and coalesce(blocker.status,'') <> 'PUBLISHED' and blocker.status = (select cast('PROCESSING' as varchar))
-                      order by blocker.sequence_no, blocker.id offset 0)
-                order by head.next_attempt_at, head.sequence_no, head.id
-                limit 200
-            ), selected as (
-                select pending.id, pending.sequence_no, pending.next_attempt_at,
-                       heads.head_due, heads.head_sequence, heads.head_id,
-                       row_number() over (partition by heads.tenant_id, heads.routing_key
-                                          order by pending.sequence_no, pending.id) as key_position
-                from heads join t_ingestion_outbox pending
-                  on pending.tenant_id = heads.tenant_id and pending.routing_key = heads.routing_key
-                 and coalesce(pending.status,'') <> 'PUBLISHED' and pending.status = (select cast('PENDING' as varchar))
-                 and pending.sequence_no <= coalesce((
-                     select cutoff.sequence_no from t_ingestion_outbox cutoff
-                     where cutoff.tenant_id = heads.tenant_id and cutoff.routing_key = heads.routing_key
-                       and coalesce(cutoff.status,'') <> 'PUBLISHED' and cutoff.status = (select cast('PENDING' as varchar))
-                     order by cutoff.sequence_no, cutoff.id offset 15 rows fetch first 1 row only
-                 ), 9223372036854775807)
-            ), due as (
-                select id, head_due, head_sequence, head_id, sequence_no, key_position from selected
-                where key_position <= 16 and next_attempt_at <= :now
-                order by key_position, head_due, head_sequence, sequence_no, head_id, id limit 200
-            )
-            select queued.*, payload.stored_payload from due join t_ingestion_outbox queued on queued.id = due.id
-            left join t_ingestion_outbox_payload payload on payload.id=queued.id
-            order by due.key_position, due.head_due, due.head_sequence, due.sequence_no, due.head_id, due.id
-            """, nativeQuery = true)
-    List<IngestionOutboxEvent> findDueOrderedFallback(@Param("now") Instant now);
-
     /** A full page of independent heads precedes every same-key successor. */
     default List<IngestionOutboxEvent> findDueOrderedBatch(Instant now) {
         var heads = findDueIndependentHeads(now);
@@ -87,7 +25,10 @@ public interface IngestionOutboxRepository extends TenantScopedRepository<Ingest
     @org.springframework.data.jpa.repository.QueryHints(
             @jakarta.persistence.QueryHint(name = "jakarta.persistence.query.timeout", value = "5000"))
     // Bound the due-order scan before checking predecessor and processing fences.
-    // A full 200-head page is exactly the first fair page of the fallback query.
+    // A scalar cutoff keeps a custom plan from sorting the entire due backlog.
+    // Fewer than 200 distinct keys cannot yield a full page of independent heads.
+    // Only the earliest candidate per key can be its true head. Load payloads
+    // only for a full 200-head page; partial discovery goes through the fallback.
     // Keep fallback planning separate so its backlog-dependent cost cannot
     // trigger JIT compilation on the bounded path.
     @Query(value = """
@@ -95,14 +36,19 @@ public interface IngestionOutboxRepository extends TenantScopedRepository<Ingest
                 select candidate.id, candidate.tenant_id, candidate.routing_key,
                        candidate.next_attempt_at, candidate.sequence_no
                 from t_ingestion_outbox candidate
-                where coalesce(candidate.status,'') <> 'PUBLISHED' and candidate.status = (select cast('PENDING' as varchar))
-                  and candidate.next_attempt_at <= :now
+                where coalesce(candidate.status,'') <> 'PUBLISHED' and candidate.status = 'PENDING'
+                  and candidate.next_attempt_at <= (select cast(:now as timestamp with time zone))
                 order by candidate.next_attempt_at, candidate.sequence_no, candidate.id
                 limit 400
+            ), candidate_keys as (
+                select distinct on (tenant_id, routing_key) id, tenant_id, routing_key, next_attempt_at, sequence_no
+                from candidate_window
+                order by tenant_id, routing_key, sequence_no, id
             ), heads as (
                 select candidate.id, candidate.next_attempt_at, candidate.sequence_no
-                from candidate_window candidate
-                where candidate.id = (
+                from candidate_keys candidate
+                where (select count(*) from candidate_keys) >= 200
+                  and candidate.id = (
                     select first_row.id from t_ingestion_outbox first_row
                     where first_row.tenant_id = candidate.tenant_id
                       and first_row.routing_key = candidate.routing_key
@@ -118,6 +64,7 @@ public interface IngestionOutboxRepository extends TenantScopedRepository<Ingest
             )
             select queued.*, payload.stored_payload from heads join t_ingestion_outbox queued on queued.id = heads.id
             left join t_ingestion_outbox_payload payload on payload.id=queued.id
+            where (select count(*) from heads) = 200
             order by heads.next_attempt_at, heads.sequence_no, heads.id
             """, nativeQuery = true)
     List<IngestionOutboxEvent> findDueIndependentHeads(@Param("now") Instant now);
@@ -125,14 +72,22 @@ public interface IngestionOutboxRepository extends TenantScopedRepository<Ingest
     @Query("select count(*) from IngestionOutboxEvent e where e.status = :status")
     long countByStatus(@Param("status") String status);
 
-    List<IngestionOutboxEvent> findTop100ByTenantIdAndStatusOrderByUpdatedAtAsc(
-            String tenantId, String status);
+    @Query("select e from IngestionOutboxEvent e where e.tenantId = :tenantId and e.status = 'DEAD' "
+            + "order by e.updatedAt asc limit 100")
+    List<IngestionOutboxEvent> findDeadForTenant(@Param("tenantId") String tenantId);
 
-    @Query("select min(e.createdAt) from IngestionOutboxEvent e where e.status = :status")
-    Instant findOldestCreatedAtByStatus(@Param("status") String status);
+    // Fixed statuses let PostgreSQL use the maintenance indexes in generic plans.
+    @Query("select count(*) from IngestionOutboxEvent e where e.status = 'PENDING'")
+    long countPending();
 
-    @Query("select min(e.updatedAt) from IngestionOutboxEvent e where e.status = :status")
-    Instant findOldestUpdatedAtByStatus(@Param("status") String status);
+    @Query("select count(*) from IngestionOutboxEvent e where e.status = 'DEAD'")
+    long countDead();
+
+    @Query("select min(e.createdAt) from IngestionOutboxEvent e where e.status = 'PENDING'")
+    Instant findOldestPendingCreatedAt();
+
+    @Query("select min(e.updatedAt) from IngestionOutboxEvent e where e.status = 'DEAD'")
+    Instant findOldestDeadUpdatedAt();
 
     // Native single-statement updates retain the CAS predicate under row locks.
     // Multi-table entity HQL mutations can preselect IDs before taking that lock.

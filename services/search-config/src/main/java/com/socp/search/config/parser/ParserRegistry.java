@@ -36,6 +36,9 @@ public class ParserRegistry {
             "log.file.path", "batch_id", "batchId", "ingest_batch_id", "line_number",
             "lineNumber", "batch_line");
 
+    private static final com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>> JSON_OBJECT =
+            new com.fasterxml.jackson.core.type.TypeReference<>() {};
+
     private final List<EventParser> parsers;
     private final Map<String, EventParser> byVendor = new LinkedHashMap<>();
 
@@ -74,10 +77,20 @@ public class ParserRegistry {
         if (raw == null || raw.isBlank()) {
             return Map.of();
         }
+        // A generic JSON line can visit all four JSON recognizers. Decode it once
+        // without changing hint priority or any recognizer's malformed-input behavior.
+        Map<String, Object> object = null;
+        if (raw.stripLeading().startsWith("{")) {
+            try {
+                object = MAPPER.readValue(raw, JSON_OBJECT);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+                // Let the selected parser produce its normal error or fallback for this line.
+            }
+        }
         if (vendorHint != null && !vendorHint.isBlank()) {
             EventParser p = byVendor.get(vendorHint.trim().toLowerCase());
             if (p != null) {
-                Map<String, String> out = safeParse(p, raw);
+                Map<String, String> out = safeParse(p, raw, object);
                 if (out != null) {
                     return finishAutoParse(p, raw, out, depth);
                 }
@@ -85,7 +98,7 @@ public class ParserRegistry {
         }
         // 特征路由：Sysmon JSON（Event/EventData）→ JSON → syslog → CEF → LEEF → KV
         for (EventParser p : parsers) {
-            Map<String, String> out = safeParse(p, raw);
+            Map<String, String> out = safeParse(p, raw, object);
             if (out != null) {
                 return finishAutoParse(p, raw, out, depth);
             }
@@ -231,7 +244,12 @@ public class ParserRegistry {
     }
 
     private Map<String, String> safeParse(EventParser p, String raw) {
+        return safeParse(p, raw, null);
+    }
+
+    private Map<String, String> safeParse(EventParser p, String raw, Map<String, Object> object) {
         try {
+            if (object != null && p instanceof JsonObjectParser json) return json.parseObject(object);
             return p.parse(raw);
         } catch (IllegalArgumentException e) {
             // 格式是这种但内容坏：记录但不中断整批（由调用方计入 parse failure）

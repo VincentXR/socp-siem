@@ -1,7 +1,7 @@
 package com.socp.search.config.service;
 
 import com.socp.platform.test.MiddlewareImages;
-import com.socp.search.config.persistence.repository.IngestionOutboxRepository;
+import com.socp.search.config.persistence.repository.IngestionOutboxSelection;
 import com.socp.search.config.persistence.repository.SearchEventRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -142,10 +142,13 @@ class IngestionCommitBatchPostgresTest extends IngestionCommitBatchPersistenceTe
                     from generate_series(1, 4000) as n
                     """, tenant);
             var ids = java.util.stream.IntStream.rangeClosed(1, 100).mapToObj(n -> "identity-" + n).toList();
-            for (Class<?> repository : java.util.List.of(SearchEventRepository.class, IngestionOutboxRepository.class)) {
-                String sql = repository.getMethod("findByTenantIdAndEventIdIn", String.class, java.util.Collection.class)
-                        .getAnnotation(Query.class).value().replace(":tenantId", "'" + tenant + "'")
-                        .replace(":eventIds", "'" + String.join("','", ids) + "'");
+            String searchLookup = SearchEventRepository.class
+                    .getMethod("findByTenantIdAndEventIdIn", String.class, java.util.Collection.class)
+                    .getAnnotation(Query.class).value();
+            String literals = "'" + String.join("','", ids) + "'";
+            for (String template : java.util.List.of(searchLookup.replace(":eventIds", literals),
+                    IngestionOutboxSelection.POSTGRES_RECEIPTS.replace(":eventIds", "array[" + literals + "]"))) {
+                String sql = template.replace(":tenantId", "'" + tenant + "'");
                 String plan = String.join("\n", jdbc.queryForList("EXPLAIN " + sql, String.class));
                 // A composite scan or a bitmap intersection can apply both
                 // bounds before fetching payloads. Reject the stale-statistics
@@ -158,7 +161,13 @@ class IngestionCommitBatchPostgresTest extends IngestionCommitBatchPersistenceTe
                         && line.contains("event_id")), plan);
             }
             org.junit.jupiter.api.Assertions.assertEquals(100, canonical.findByTenantIdAndEventIdIn(tenant, ids).size());
-            org.junit.jupiter.api.Assertions.assertEquals(100, outbox.findByTenantIdAndEventIdIn(tenant, ids).size());
+            var requested = new java.util.ArrayList<>(ids);
+            requested.add(ids.getFirst());
+            requested.add("missing-receipt");
+            var receipts = outbox.findByTenantIdAndEventIdIn(tenant, requested);
+            org.junit.jupiter.api.Assertions.assertEquals(100, receipts.size());
+            org.junit.jupiter.api.Assertions.assertEquals(java.util.Set.copyOf(ids),
+                    receipts.stream().map(row -> row.getEventId()).collect(java.util.stream.Collectors.toSet()));
         } finally {
             for (String table : tables) {
                 jdbc.update("delete from " + table + " where tenant_id like 'identity-retained-%'");
