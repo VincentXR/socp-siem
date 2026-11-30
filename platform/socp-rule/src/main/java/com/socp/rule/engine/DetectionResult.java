@@ -192,11 +192,16 @@ public record DetectionResult(
 
     private static Map<String, String> immutableMap(Map<String, String> source) {
         if (source == null || source.isEmpty()) return Map.of();
-        Map<String, String> copy = new LinkedHashMap<>();
-        source.forEach((key, value) -> {
-            if (key != null && !key.isBlank()) copy.put(key, value == null ? "" : value);
-        });
-        return Map.copyOf(copy);
+        for (var entry : source.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null) {
+                Map<String, String> copy = new LinkedHashMap<>();
+                source.forEach((key, value) -> {
+                    if (key != null && !key.isBlank()) copy.put(key, value == null ? "" : value);
+                });
+                return Map.copyOf(copy);
+            }
+        }
+        return Map.copyOf(source);
     }
 
     /** Kafka input identity; unknown values are represented by -1. */
@@ -265,11 +270,16 @@ public record DetectionResult(
                     .filter(id -> id != null && !id.isBlank()).distinct().toList();
         }
 
+        private static final SuppressionDecision EMPTY_NONE = new SuppressionDecision("NONE", 0, 0, List.of());
+        private static final SuppressionDecision EMPTY_WINDOW = new SuppressionDecision("WINDOW", 0, 0, List.of());
+
         public static SuppressionDecision none(List<Alert> candidates, List<Alert> alerts) {
+            if (size(candidates) == 0 && size(alerts) == 0) return EMPTY_NONE;
             return new SuppressionDecision("NONE", size(candidates), size(alerts), List.of());
         }
 
         public static SuppressionDecision window(List<Alert> candidates, List<Alert> alerts) {
+            if (size(candidates) == 0 && size(alerts) == 0) return EMPTY_WINDOW;
             java.util.Set<String> emitted = alerts == null ? java.util.Set.of() : alerts.stream()
                     .filter(Objects::nonNull)
                     .map(Alert::id)

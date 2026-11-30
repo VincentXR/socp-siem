@@ -35,10 +35,10 @@ class IngestPipelineTest {
         var commit = mock(IngestionCommitService.class);
         var monitor = mock(IngestTaskMonitor.class);
         for (String source : List.of("a", "b")) {
-            when(normalizer.sourceContext(source, "shared"))
-                    .thenReturn(new IngestSourceContext("shared", source,
-                            com.socp.search.config.domain.ParseFormat.JSON, List.of(), null, null, true));
-            when(normalizer.normalize(eq(source), eq("shared"), any(), any()))
+            var context = new IngestSourceContext("shared", source,
+                    com.socp.search.config.domain.ParseFormat.JSON, List.of(), null, null, true);
+            when(normalizer.sourceContext(source, "shared")).thenReturn(context);
+            when(normalizer.normalizeResolved(eq(source), eq("shared"), any(), any(), eq(context)))
                     .thenReturn(new IngestEventNormalizer.NormalizedEvent(event(source), Map.of(), "shared", source));
         }
         when(monitor.runtime("shared", true)).thenReturn(Map.of("eps1m", 0.0));
@@ -120,9 +120,9 @@ class IngestPipelineTest {
         IngestTaskMonitor monitor = mock(IngestTaskMonitor.class);
         SearchEvent first = event("event-1");
         SearchEvent second = event("event-2");
-        when(normalizer.normalize(eq("one"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("one"), eq("collector-1"), any(), any(), any()))
                 .thenReturn(new IngestEventNormalizer.NormalizedEvent(first, Map.of("eventId", "event-1"), "collector-1"));
-        when(normalizer.normalize(eq("two"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("two"), eq("collector-1"), any(), any(), any()))
                 .thenReturn(new IngestEventNormalizer.NormalizedEvent(second, Map.of("eventId", "event-2"), "collector-1"));
         when(monitor.runtime("collector-1", true)).thenReturn(Map.of("eps1m", 2.0));
         IngestPipeline pipeline = new IngestPipeline(normalizer, commit, monitor,
@@ -142,7 +142,7 @@ class IngestPipelineTest {
         IngestionCommitService commit = mock(IngestionCommitService.class);
         IngestTaskMonitor monitor = mock(IngestTaskMonitor.class);
         when(monitor.runtime("collector-1", true)).thenReturn(Map.of("eps1m", 0.0));
-        when(normalizer.normalize(anyString(), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(anyString(), eq("collector-1"), any(), any(), any()))
                 .thenAnswer(invocation -> {
                     String line = invocation.getArgument(0, String.class);
                     return new IngestEventNormalizer.NormalizedEvent(
@@ -174,7 +174,7 @@ class IngestPipelineTest {
         IngestEventNormalizer normalizer = mock(IngestEventNormalizer.class);
         IngestionCommitService commit = mock(IngestionCommitService.class);
         IngestTaskMonitor monitor = mock(IngestTaskMonitor.class);
-        when(normalizer.normalize(eq("event"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("event"), eq("collector-1"), any(), any(), any()))
                 .thenThrow(new IllegalStateException("source database unavailable"));
         when(monitor.runtime("collector-1", true)).thenReturn(Map.of("eps1m", 0.0));
         IngestPipeline pipeline = new IngestPipeline(normalizer, commit, monitor,
@@ -192,11 +192,11 @@ class IngestPipelineTest {
         IngestEventNormalizer normalizer = mock(IngestEventNormalizer.class);
         IngestionCommitService commit = mock(IngestionCommitService.class);
         IngestTaskMonitor monitor = mock(IngestTaskMonitor.class);
-        when(normalizer.normalize(eq("event"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("event"), eq("collector-1"), any(), any(), any()))
                 .thenThrow(new IngestParseException("event contains too many fields"));
         when(monitor.runtime("collector-1", true)).thenReturn(Map.of("eps1m", 0.0));
         IngestParseFailureService failures = mock(IngestParseFailureService.class);
-        when(normalizer.parserVersion("event", "collector-1")).thenReturn("rules:7");
+        when(normalizer.parserVersion(any())).thenReturn("rules:7");
         when(failures.record(eq("event"), eq("collector-1"), eq("rules:7"), anyString(), any()))
                 .thenReturn(new com.socp.search.config.persistence.entity.IngestParseFailureEntity());
         IngestPipeline pipeline = new IngestPipeline(normalizer, commit, monitor,
@@ -220,13 +220,13 @@ class IngestPipelineTest {
         IngestParseFailureService failures = mock(IngestParseFailureService.class);
         SearchEvent first = event("event-1");
         SearchEvent third = event("event-3");
-        when(normalizer.normalize(eq("valid-1"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("valid-1"), eq("collector-1"), any(), any(), any()))
                 .thenReturn(new IngestEventNormalizer.NormalizedEvent(first, Map.of(), "collector-1"));
-        when(normalizer.normalize(eq("invalid"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("invalid"), eq("collector-1"), any(), any(), any()))
                 .thenThrow(new IngestParseException("bad payload"));
-        when(normalizer.normalize(eq("valid-2"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("valid-2"), eq("collector-1"), any(), any(), any()))
                 .thenReturn(new IngestEventNormalizer.NormalizedEvent(third, Map.of(), "collector-1"));
-        when(normalizer.parserVersion("invalid", "collector-1")).thenReturn("rules:8");
+        when(normalizer.parserVersion(any())).thenReturn("rules:8");
         when(failures.record(eq("invalid"), eq("collector-1"), eq("rules:8"),
                 eq("bad payload"), anyString()))
                 .thenReturn(new com.socp.search.config.persistence.entity.IngestParseFailureEntity());
@@ -252,9 +252,9 @@ class IngestPipelineTest {
     @Test
     void clientRetryUsesSameQuarantineIdentityButIndependentLogsDoNot() {
         IngestEventNormalizer normalizer = mock(IngestEventNormalizer.class);
-        when(normalizer.normalize(eq("invalid"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("invalid"), eq("collector-1"), any(), any(), any()))
                 .thenThrow(new IngestParseException("bad payload"));
-        when(normalizer.parserVersion("invalid", "collector-1")).thenReturn("rules:8");
+        when(normalizer.parserVersion(any())).thenReturn("rules:8");
         IngestParseFailureService failures = mock(IngestParseFailureService.class);
         when(failures.record(anyString(), anyString(), anyString(), anyString(), any()))
                 .thenReturn(new com.socp.search.config.persistence.entity.IngestParseFailureEntity());
@@ -278,9 +278,9 @@ class IngestPipelineTest {
     @Test
     void quarantineWriteFailureReturnsRetryableServiceErrorWithoutAcknowledgingTheLine() {
         IngestEventNormalizer normalizer = mock(IngestEventNormalizer.class);
-        when(normalizer.normalize(eq("event"), eq("collector-1"), any(), any()))
+        when(normalizer.normalizeResolved(eq("event"), eq("collector-1"), any(), any(), any()))
                 .thenThrow(new IngestParseException("bad payload"));
-        when(normalizer.parserVersion("event", "collector-1")).thenReturn("rules:7");
+        when(normalizer.parserVersion(any())).thenReturn("rules:7");
         IngestParseFailureService failures = mock(IngestParseFailureService.class);
         when(failures.record(anyString(), anyString(), anyString(), anyString(), any()))
                 .thenThrow(new IllegalStateException("database unavailable"));
@@ -301,7 +301,7 @@ class IngestPipelineTest {
         IngestionCommitService commit = mock(IngestionCommitService.class);
         IngestTaskMonitor monitor = mock(IngestTaskMonitor.class);
         when(monitor.runtime("collector-1", true)).thenReturn(Map.of("eps1m", 0.0));
-        when(normalizer.normalize(anyString(), eq("collector-1"), anyString(), any()))
+        when(normalizer.normalizeResolved(anyString(), eq("collector-1"), anyString(), any(), any()))
                 .thenAnswer(invocation -> {
                     String line = invocation.getArgument(0, String.class);
                     return new IngestEventNormalizer.NormalizedEvent(
@@ -316,7 +316,7 @@ class IngestPipelineTest {
         });
 
         org.mockito.ArgumentCaptor<String> identities = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(normalizer, times(2)).normalize(anyString(), eq("collector-1"), identities.capture(), any());
+        verify(normalizer, times(2)).normalizeResolved(anyString(), eq("collector-1"), identities.capture(), any(), any());
         assertEquals("request-1:0:f19dd94571fb016a695cf055017ebe038f76b282e713375bc9b31213fa014d87",
                 identities.getAllValues().getFirst(), "existing transport retry identities must remain stable");
         assertNotEquals(identities.getAllValues().get(0), identities.getAllValues().get(1));

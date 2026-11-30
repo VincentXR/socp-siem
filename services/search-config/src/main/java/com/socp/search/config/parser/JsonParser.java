@@ -9,7 +9,7 @@ import java.util.Map;
  * JSON 解析器：{@code {...}} 行整体展平为字段，再做 canonical 别名映射。
  * 典型输入：Vector/Falco/Sysmon/Suricata JSON 事件、采集器包装行（collector/host/source/msg/src_ip）。
  */
-public final class JsonParser implements EventParser {
+public final class JsonParser implements JsonObjectParser {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -26,12 +26,17 @@ public final class JsonParser implements EventParser {
         try {
             @SuppressWarnings("unchecked")
             Map<String, Object> obj = MAPPER.readValue(raw, Map.class);
-            Map<String, String> flat = new LinkedHashMap<>();
-            flatten("", obj, flat);
-            return CanonicalEvent.canonicalize(flat);
+            return parseObject(obj);
         } catch (Exception e) {
             throw new IllegalArgumentException("JSON 解析失败: " + e.getMessage(), e);
         }
+    }
+
+    @Override
+    public Map<String, String> parseObject(Map<String, Object> object) {
+        Map<String, String> flat = new LinkedHashMap<>();
+        flatten("", object, flat);
+        return CanonicalEvent.canonicalize(flat);
     }
 
     private void flatten(String prefix, Map<String, Object> map, Map<String, String> out) {

@@ -546,12 +546,12 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
         boolean succeeded = false;
         claimBatchSizeGauge.set(claimBatchSize);
         try {
-            pendingCountGauge.set(repository.countByStatus("PENDING"));
-            Instant oldest = repository.findOldestCreatedAtByStatus("PENDING");
+            pendingCountGauge.set(repository.countPending());
+            Instant oldest = repository.findOldestPendingCreatedAt();
             oldestPendingAgeSecondsGauge.set(oldest == null
                     ? 0 : Math.max(0, Duration.between(oldest, now).toSeconds()));
-            deadCountGauge.set(repository.countByStatus("DEAD"));
-            Instant oldestDead = repository.findOldestUpdatedAtByStatus("DEAD");
+            deadCountGauge.set(repository.countDead());
+            Instant oldestDead = repository.findOldestDeadUpdatedAt();
             oldestDeadAgeSecondsGauge.set(oldestDead == null
                     ? 0 : Math.max(0, Duration.between(oldestDead, now).toSeconds()));
             succeeded = true;

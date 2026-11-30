@@ -39,7 +39,7 @@ class IngestionOutboxAdminServiceTest {
         given(event.getId()).willReturn("outbox-1");
         given(event.getEventId()).willReturn("event-1");
         given(event.getAttempts()).willReturn(12);
-        given(repository.findTop100ByTenantIdAndStatusOrderByUpdatedAtAsc("tenant-a", "DEAD"))
+        given(repository.findDeadForTenant("tenant-a"))
                 .willReturn(List.of(event));
 
         var records = service().dead();

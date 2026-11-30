@@ -111,10 +111,13 @@ public class IngestEventNormalizer {
      */
     NormalizedEvent normalize(String line, String collectorHint, String fallbackEventId,
                               ReferenceSetStore.Snapshot lookups) {
+        return normalizeResolved(line, collectorHint, fallbackEventId, lookups, sourceContext(line, collectorHint));
+    }
+
+    NormalizedEvent normalizeResolved(String line, String collectorHint, String fallbackEventId,
+                                      ReferenceSetStore.Snapshot lookups, IngestSourceContext sourceContext) {
         Instant receivedAt = clock.instant();
         ReferenceSetStore.Snapshot enrichment = lookups != null ? lookups : lookupSnapshot();
-        IngestSourceContext sourceContext = sourceResolver == null
-                ? null : sourceResolver.resolve(line, collectorHint);
         Map<String, String> parsed = sourceContext == null
                 ? parsers.parse(line, collectorHint)
                 : parsers.parse(line, sourceContext.format(), null);
@@ -270,8 +273,11 @@ public class IngestEventNormalizer {
     }
 
     String parserVersion(String line, String collectorHint) {
-        if (sourceResolver == null || pipelineResolver == null) return "builtin";
-        return pipelineResolver.version(sourceResolver.resolve(line, collectorHint));
+        return pipelineResolver == null ? "builtin" : parserVersion(sourceContext(line, collectorHint));
+    }
+
+    String parserVersion(IngestSourceContext source) {
+        return source == null || pipelineResolver == null ? "builtin" : pipelineResolver.version(source);
     }
 
     private static String stableEventId(String fallbackEventId) {
