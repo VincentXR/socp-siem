@@ -184,14 +184,15 @@ public class IngestionOutboxBatchService {
     private static String followerClaimSql(int followers, int heads) {
         // One server UPDATE sees the entire locked set. An omitted or ineligible
         // pending predecessor still blocks its suffix. Probe the unique lease
-        // key before checking anchor metadata, even while status statistics lag.
+        // key before checking anchor metadata. A scalar lookup keeps the computed
+        // key indexable when the runtime tenant policy is enforced.
         return "update t_ingestion_outbox e set status='PROCESSING', claim_token=?, "
                 + "processing_key=null, updated_at=?, claimed_at=?, attempts=attempts+1 "
                 + "where e.id in (" + placeholders(followers) + ") "
                 + "and case when e.tenant_id=? and e.status='PENDING' then 1 else 0 end=1 "
                 + "and e.attempts<? and e.next_attempt_at<=? "
                 + "and exists (select 1 from t_ingestion_outbox anchor "
-                + "where anchor.processing_key=concat(concat(e.tenant_id, ':'), e.routing_key) "
+                + "where anchor.processing_key=(select concat(concat(e.tenant_id, ':'), e.routing_key)) "
                 + "and case when anchor.id in (" + placeholders(heads) + ") "
                 + "and anchor.tenant_id=e.tenant_id and anchor.routing_key=e.routing_key "
                 + "and anchor.status='PROCESSING' then anchor.claim_token else null end=? offset 0) "
