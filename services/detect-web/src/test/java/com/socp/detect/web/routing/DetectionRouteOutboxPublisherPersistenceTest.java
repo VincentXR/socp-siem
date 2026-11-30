@@ -2,6 +2,9 @@ package com.socp.detect.web.routing;
 
 import com.socp.detect.web.persistence.entity.DetectionRouteOutboxEntity;
 import com.socp.detect.web.persistence.repository.DetectionRouteOutboxRepository;
+import com.socp.detect.web.persistence.entity.DetectionRouteSourceEntity;
+import com.socp.detect.web.persistence.repository.DetectionRouteSourceRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import com.socp.platform.tenant.context.TenantContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class DetectionRouteOutboxPublisherPersistenceTest {
     @Autowired protected DetectionRouteOutboxRepository repository;
+    @Autowired private DetectionRouteSourceRepository sourceRepository;
     @Autowired protected JdbcTemplate jdbc;
     protected DetectionRouteOutboxPublisher publisher;
 
@@ -36,8 +40,29 @@ class DetectionRouteOutboxPublisherPersistenceTest {
     @AfterEach
     void tearDown() {
         jdbc.update("delete from t_detection_route_outbox where tenant_id = ?", "route-test");
+        jdbc.update("delete from t_detection_route_source where tenant_id = ?", "route-test");
         publisher.close();
         TenantContext.clear();
+    }
+
+    @Test
+    void lateRouteCreationPreservesCommittedSourceAndDeliveryReceipts() {
+        var now = Instant.now();
+        var source = new DetectionRouteSourceEntity("route-test", "canonical", 0, 45L, "event-45",
+                "v2", "original-plan", 2, null, "ROUTED", null, now);
+        sourceRepository.saveAndFlush(source);
+        var competingSource = new DetectionRouteSourceEntity("route-test", "canonical", 0, 45L, "event-45",
+                "v2", "later-plan", 1, null, "DUPLICATE", null, now);
+        assertThrows(DataIntegrityViolationException.class, () -> sourceRepository.saveAndFlush(competingSource));
+        assertEquals("original-plan", sourceRepository.findByTenantIdAndSourceTopicAndSourcePartitionAndSourceOffset(
+                "route-test", "canonical", 0, 45L).orElseThrow().getPlanVersion());
+
+        var delivery = processing(1);
+        var competingDelivery = new DetectionRouteOutboxEntity(delivery.getDeliveryId(), "route-test", "event-45",
+                "v2", "later-plan", "STATELESS", "event", "event-45", "key-45", "canonical", 0, 45,
+                "socp-detection-routed-v2", "{}", now);
+        assertThrows(DataIntegrityViolationException.class, () -> repository.saveAndFlush(competingDelivery));
+        assertEquals("PROCESSING", load(delivery).getStatus());
     }
 
     @Test

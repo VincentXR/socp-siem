@@ -3,11 +3,16 @@ package com.socp.detect.web.persistence.entity;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
+import jakarta.persistence.Transient;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 
 import java.nio.charset.StandardCharsets;
+import org.springframework.data.domain.Persistable;
+
 import java.time.Instant;
 import java.util.UUID;
 
@@ -19,7 +24,20 @@ import java.util.UUID;
         @Index(name = "idx_detection_route_source_event",
                 columnList = "tenant_id,source_event_id")
 })
-public class DetectionRouteSourceEntity {
+public class DetectionRouteSourceEntity implements Persistable<String> {
+
+    // Source positions and delivery IDs are assigned before insertion.
+    // A competing insert must replay the committed receipt, never merge over its state.
+    @Transient
+    private boolean newEntity = true;
+
+    @Override
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public boolean isNew() { return newEntity; }
+
+    @PostLoad
+    @PostPersist
+    void markPersisted() { newEntity = false; }
 
     @Id
     @Column(name = "id", length = 36)
@@ -86,6 +104,7 @@ public class DetectionRouteSourceEntity {
         this.createdAt = createdAt == null ? Instant.now() : createdAt;
     }
 
+    @Override
     public String getId() { return id; }
     public String getTenantId() { return tenantId; }
     public String getSourceTopic() { return sourceTopic; }

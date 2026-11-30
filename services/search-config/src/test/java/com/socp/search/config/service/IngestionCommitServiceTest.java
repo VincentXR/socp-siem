@@ -34,6 +34,25 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class IngestionCommitServiceTest {
 
     @Test
+    void fingerprintsMatchPreviouslyPersistedIdentities() {
+        var fields = new LinkedHashMap<String, String>();
+        fields.put("z", "引号\"和换行\n");
+        fields.put("a", null);
+        fields.put("ingested_at", "transient");
+        var ecs = Map.of("source.ip", "192.0.2.1", "event_time_generated", "ignored");
+        var event = new SearchEvent("id", Instant.parse("2026-12-03T01:02:03.123456Z"),
+                null, "", "HIGH", "log", fields, ecs);
+        // Digests written by the original sorted-JSON serializer.
+        assertEquals("f116a48bd2c76a3bb35132933752f6be7121848eda71a864ebd5b7a36ca67587",
+                IngestionEventIdentity.fingerprint(event));
+        fields.put("event_time_generated", "TRUE");
+        assertEquals("73b1c0c81be20c1ce37eb097fe3145c4d80dcaf9c8ec646ea0aa079e8d65240c",
+                IngestionEventIdentity.fingerprint(event));
+        assertEquals("8c8b7fd153fbb3b5d81dcdf7e0f5315380e8adf51dcc59837cebe2cb4165fb5a",
+                IngestionEventIdentity.fingerprint(new SearchEvent("id", null, null, null, null, null, null, null)));
+    }
+
+    @Test
     void persistedContentFingerprintRetainsItsPreviousEncoding() {
         var event = new SearchEvent("event-a", Instant.parse("2026-10-29T00:00:00Z"),
                 "auth", "host-a", "HIGH", "Failed password",
