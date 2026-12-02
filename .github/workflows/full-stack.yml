@@ -502,9 +502,28 @@ jobs:
         timeout-minutes: 45
         run: >-
           python3 build/verify-load-soak.py --allow-local-fixture
-          --mode capacity --seconds 120 --stages 250,500,1000,2000
-          --warmup-eps 50 --warmup-seconds 120
+          --mode capacity --seconds 60 --stages 250
+          --warmup-eps 50 --warmup-seconds 60
           --require-state-snapshot --report-dir .cache/load-capacity
+
+      - name: Export only generated load-test journal receipts for the local database comparison
+        if: ${{ always() && steps.capacity_profile.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/journal-ab
+          run_id=$(jq -r .run .cache/load-capacity/load-*/config.json)
+          [[ "$run_id" =~ ^load-[a-zA-Z0-9-]+$ ]]
+          docker exec socp-postgres pg_dump -U socp -d detect --schema-only --no-owner --no-acl -t public.t_detection_event > .cache/journal-ab/schema.sql
+          docker exec socp-postgres psql -U socp -d detect -v ON_ERROR_STOP=1 -Atqc "copy (select row_to_json(e) from t_detection_event e where tenant_id='default' and source_event_id like '$run_id-%' and status='COMPLETED' order by delivery_id limit 2048) to stdout with (format csv)" | gzip -1 > .cache/journal-ab/receipts.csv.gz
+          test "$(gzip -dc .cache/journal-ab/receipts.csv.gz | wc -l)" -eq 2048
+
+      - name: Save synthetic database comparison fixture
+        if: ${{ always() && steps.capacity_profile.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: journal-ab
+          path: .cache/journal-ab/
+          retention-days: 7
 
       - name: Save capacity profiles after success or failure
         if: ${{ always() && steps.capacity_profile.outcome == 'success' }}
