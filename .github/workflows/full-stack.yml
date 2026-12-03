@@ -523,7 +523,7 @@ jobs:
         timeout-minutes: 75
         run: >-
           python3 build/verify-load-soak.py --allow-local-fixture
-          --seconds 3600 --eps 5 --report-dir .cache/load-soak
+          --seconds 3600 --eps 25 --report-dir .cache/load-soak
 
       - name: Run optional bounded pressure verification
         if: ${{ inputs.run_load_pressure }}
