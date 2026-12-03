@@ -109,6 +109,7 @@ jobs:
       # Exercise mixed-shard partition batches in both functional recovery and
       # capacity runs. Source event shape and acceptance thresholds stay fixed.
       SOCP_DETECT_STATE_SHARDS: "4"
+      SOCP_DETECT_ALERT_OUTBOX_CONCURRENCY: "6"
       # Alert also loads enrichment, delivery, JPA and OpenAPI. Its first
       # paginated alarm request exceeds the generic metadata budget.
       SOCP_ALERT_WEB_JVM_OPTS: "-Xms16m -Xmx192m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC"
