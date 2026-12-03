@@ -45,6 +45,7 @@ services:
     <<: *socp-runtime
     image: ${SOCP_POSTGRES_IMAGE:?load infra/middleware-images.env}
     container_name: socp-postgres
+    command: [postgres, -c, shared_preload_libraries=pg_stat_statements, -c, track_io_timing=on, -c, pg_stat_statements.track_planning=on]
     environment:
       POSTGRES_USER: socp
       # Keep the bootstrap administrator separate when callers provide a

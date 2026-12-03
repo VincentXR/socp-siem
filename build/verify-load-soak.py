@@ -921,11 +921,43 @@ def reconcile():
     return result
 
 
+def postgres_cgroup(name, point):
+    stats = {}
+    for metric in ("cpu.stat", "memory.events", "memory.stat", "memory.pressure", "io.pressure"):
+        process = subprocess.run(
+            ["docker", "exec", "socp-postgres", "cat", "/sys/fs/cgroup/" + metric],
+            capture_output=True, text=True, timeout=10)
+        if process.returncode == 0:
+            stats[metric] = process.stdout
+    (OUT / (name + "-cgroup-" + point + ".json")).write_text(json.dumps(stats))
+
+
+def profile_statements(name, point):
+    query = """
+        select coalesce(json_agg(sample), '[]'::json) from (
+            select d.datname, s.queryid, s.calls, s.plans, s.rows, s.total_exec_time,
+                   s.total_plan_time, s.shared_blks_hit, s.shared_blks_read,
+                   s.shared_blk_read_time, s.shared_blk_write_time, s.temp_blks_written,
+                   s.wal_bytes, s.wal_fpi, s.wal_records, s.jit_generation_time + s.jit_emission_time +
+                   s.jit_optimization_time + s.jit_inlining_time as jit_ms,
+                   left(regexp_replace(s.query, '[[:space:]]+', ' ', 'g'), 240) as statement
+            from pg_stat_statements s join pg_database d on d.oid=s.dbid
+            where s.userid=(select oid from pg_roles where rolname='socp_runtime')
+              and d.datname in ('search','detect','alert')
+            order by s.total_exec_time desc limit 150
+        ) sample
+    """
+    (OUT / (name + "-pg-" + point + ".json")).write_text(sql("search", query))
+
+
 def run_phase(name, eps, seconds, next_n):
     global phase, warm_id, query_ids
     phase = name
     saturation.clear()
     saturation_reason.clear()
+    if name.startswith("capacity-"):
+        postgres_cgroup(name, "start")
+        sql("search", "select pg_stat_statements_reset()")
     started_wall = time.time()
     start = time.monotonic()
     deadline = start + seconds
@@ -1075,6 +1107,9 @@ def run_phase(name, eps, seconds, next_n):
     result["pass"] = phase_passed(result, eps * seconds, guard.is_set())
     (OUT / (name + ".json")).write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({"completedPhase": result}), flush=True)
+    if name.startswith("capacity-"):
+        profile_statements(name, "settled")
+        postgres_cgroup(name, "settled")
     records.append(result)
     return (next_n, result)
 
@@ -1184,6 +1219,8 @@ def main():
     parser.add_argument("--report-dir", type=pathlib.Path, default=P)
     args = parser.parse_args()
     initialize(args)
+    if args.mode == "capacity":
+        sql("search", "create extension if not exists pg_stat_statements")
     plan = load_plan(args)
     from kafka import KafkaConsumer, TopicPartition
 
