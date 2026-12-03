@@ -71,7 +71,7 @@ jobs:
           fi
 
   full-stack-heavy:
-    name: ${{ inputs.run_load_capacity && 'canonical-capacity' || 'full-stack-heavy' }}
+    name: ${{ inputs.run_load_capacity && 'direct-2000-diagnostic' || 'full-stack-heavy' }}
     needs: changes
     if: needs.changes.outputs.run_heavy == 'true'
     runs-on: ubuntu-latest
@@ -502,7 +502,7 @@ jobs:
         timeout-minutes: 45
         run: >-
           python3 build/verify-load-soak.py --allow-local-fixture
-          --mode capacity --seconds 120 --stages 250,500,1000,2000
+          --mode capacity --seconds 120 --stages 2000
           --warmup-eps 50 --warmup-seconds 120
           --require-state-snapshot --report-dir .cache/load-capacity
 
