@@ -53,13 +53,15 @@ public interface DetectionRouteOutboxRepository
     int deleteDeadBatchBefore(@Param("cutoff") Instant cutoff,
                               @Param("batchSize") int batchSize);
 
+    // Probe the delivery identity first. Immediately after a fresh batch lands,
+    // stale PENDING estimates can otherwise select the due index for each claim.
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @Query("update DetectionRouteOutboxEntity e set e.status = 'PROCESSING', "
             + "e.processingKey = concat(concat(e.tenantId, ':'), e.routingKey), "
             + "e.attempts = e.attempts + 1, e.updatedAt = :now "
-            + "where e.deliveryId = :id and e.status = 'PENDING' "
-            + "and e.nextAttemptAt <= :now and e.attempts = :expectedAttempts and e.attempts < :maxAttempts "
+            + "where e.deliveryId = :id and case when e.status = 'PENDING' then e.attempts else null end = :expectedAttempts "
+            + "and e.nextAttemptAt <= :now and e.attempts < :maxAttempts "
             + "and not exists (select blocker.deliveryId from DetectionRouteOutboxEntity blocker "
             + "where blocker.tenantId = e.tenantId and blocker.routingKey = e.routingKey "
             + "and (blocker.status = 'PROCESSING' or "

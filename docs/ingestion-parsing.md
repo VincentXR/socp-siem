@@ -314,32 +314,42 @@ needs its durable predecessor/claim check and broker acknowledgement; selection
 does not own or publish successors.
 
 Head discovery first checks at most 400 due-order candidates using the covering
-due index. Indexed predecessor and processing-row probes admit only eligible
-heads. A full 200-head page is the same first fair page as global discovery:
+due index. The due-order scan uses a literal pending status so PostgreSQL can
+use the observed pending fraction when planning a prepared query. It probes
+the earliest candidate for each distinct key and fetches payloads only if
+200 eligible heads are found. A full 200-head page is the same first fair page as global discovery:
 independent heads precede every same-key successor. If fewer than 200 heads are
 found, discard that partial page and run the complete fallback, so blocked,
 delayed or repeated keys cannot hide eligible work beyond the window. Keep the
 queries separate: the fallback's estimated backlog cost must not trigger JIT
 compilation on the bounded path. Claims and delivery still enforce ownership.
 
-The fallback reads the first pending identity per tenant/routing key with
-`DISTINCT ON` over the covering state/key index. It reads pending key metadata
-once instead of repeating a predecessor and processing-row probe for every
-successor in a deep backlog. Due-time eligibility is checked after choosing
-each key's first identity, so a delayed head still blocks its due successors.
-The selector ranks only selected keys and joins payloads only after the final
-200-identity limit. Scalar
-status expressions preserve scoped member and processing-blocker lookups when
+On PostgreSQL the fallback seeks directly to the first pending row of up to
+64 distinct tenant/routing keys in the covering index. When it reaches the
+64th key, it uses `DISTINCT ON` over the remaining key range. A separate
+existence check skips that range scan entirely for shorter walks. The tail
+scan uses the literal status to estimate the number of pending rows in
+the remaining range. The 64-key limit bounds the number of index seeks. PostgreSQL reads the next key directly from the covering index, then
+uses an ordered lateral lookup limited to 16 pending identities for each
+eligible key. These limits also apply under the runtime tenant RLS policy.
+H2 enumerates all key heads with `DISTINCT ON` and finds the prefix using a
+sequence cutoff. Both selectors check due time after choosing the first
+identity, so a delayed head blocks its due successors. They join payloads
+only after the final 200-identity limit. Scalar status expressions preserve scoped member and processing-blocker lookups when
 PostgreSQL statistics still describe an empty queue. The blocker subquery keeps
 sequence/identity order with `OFFSET 0` so its existence check can use the
 covering state/key index instead of scanning retained payloads. This also
-covers legacy processing rows without a lease key. Pathological legacy sequence
-ties can expand intermediate candidates, but the per-key result remains capped
-at 16.
+covers legacy processing rows without a lease key. The identity breaks ties between equal legacy sequence numbers.
 `IngestionOutboxClaimPostgresTest` covers retained hot-key history, a 20,000-key
 burst with stale statistics, a 100,000-row pending backlog across 32 keys,
 bounded payload fetches, independent-key discovery work, blocked candidate
 windows, ordering, and receipt-preserving index upgrades.
+
+For a PostgreSQL prefix claim, the publisher locks eligible followers and
+checks each owned head once for competing claims and the earliest pending
+predecessor outside the locked set. Only positions before that predecessor
+can advance. The transaction verifies the updated identities and their order
+before the publisher sends any records to Kafka.
 
 V18 introduced ordered due and state/key indexes. V19 replaces the due index
 with `idx_ingestion_outbox_due_covering` on
@@ -378,6 +388,19 @@ writes and requires space for the replacements during the build. Deploy the
 matching query changes with the migration; older binaries remain logically
 compatible but cannot use these active-index predicates. No event, retry,
 sequence, acknowledgement or lease is rewritten.
+
+V27 scopes the four PostgreSQL maintenance indexes to pending age, active
+claim timestamps, publication timestamps, and dead/discarded administration.
+This keeps backlog growth from turning a routing-key lookup into a scan of
+every pending entry for a tenant. The selector uses a scalar pending status
+when seeking key heads, while metrics and the dead-letter view use their
+fixed statuses to retain indexed reads with generic prepared plans.
+
+The migration builds the replacement indexes before dropping their predecessors
+in the same transaction. Schedule an ingestion write window for a large retained
+outbox and allow temporary disk space for both sets of indexes. Existing
+receipts and payloads remain readable across the upgrade. H2 keeps its existing
+indexes.
 
 V22–V24 decouple automatic maintenance eligibility from retained history,
 with zero scale factors: vacuum becomes eligible after 200,000 dead tuples,
@@ -644,10 +667,11 @@ The PostgreSQL profile enables the driver's `reWriteBatchedInserts`: each
 of 32 separately executed inserts. The original transaction boundary and
 same-key Outbox `sequence_no` enqueue order remain intact. This property is
 specific to the PostgreSQL profile; the local H2 profile is unchanged.
-Bulk identity lookups keep the tenant parameter in a scalar subquery so
-PostgreSQL can use the existing tenant/event-ID composite indexes even before
-a new tenant appears in its statistics. They remain one query per repository
-and return only that tenant's matching identities.
+The canonical event lookup keeps its tenant parameter in a scalar subquery.
+For outbox replay checks on PostgreSQL, one query expands the distinct requested
+event IDs and probes the tenant/event-ID index once per ID. It reads the stored
+payload only for matched receipts. The same bounds apply to generic prepared
+plans under tenant RLS. H2 retains the tenant-scoped `IN` lookup.
 
 Outbox acknowledgement and retry updates keep the ID lookup separate from the
 combined status/token fence. Batch claim and completion include tenant checks
@@ -678,8 +702,9 @@ tenant, key, sequence, attempt and due time before one server-side update. The
 predecessor check excludes only those locked, eligible identities; missing or
 ineligible pending rows still block every later candidate. Ownership receipts
 must match the update count and form a contiguous prefix, or the transaction
-rolls back including the head leases. The anchor check probes its unique
-`processing_key` before checking its identity, tenant, key, status and token.
+rolls back including the head leases. The anchor check computes the expected
+`processing_key` in a scalar subquery. This lets PostgreSQL probe the unique
+lease index under tenant RLS before checking identity, tenant, key, status and token.
 Stale statistics must not substitute a tenant-wide processing scan; correlated
 checks retain `OFFSET 0` boundaries to prevent join expansion.
 

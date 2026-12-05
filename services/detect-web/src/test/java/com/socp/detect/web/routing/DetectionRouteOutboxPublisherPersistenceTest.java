@@ -2,6 +2,9 @@ package com.socp.detect.web.routing;
 
 import com.socp.detect.web.persistence.entity.DetectionRouteOutboxEntity;
 import com.socp.detect.web.persistence.repository.DetectionRouteOutboxRepository;
+import com.socp.detect.web.persistence.entity.DetectionRouteSourceEntity;
+import com.socp.detect.web.persistence.repository.DetectionRouteSourceRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import com.socp.platform.tenant.context.TenantContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -12,10 +15,15 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -24,7 +32,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class DetectionRouteOutboxPublisherPersistenceTest {
     @Autowired protected DetectionRouteOutboxRepository repository;
+    @Autowired private DetectionRouteSourceRepository sourceRepository;
     @Autowired protected JdbcTemplate jdbc;
+    @Autowired private PlatformTransactionManager transactionManager;
     protected DetectionRouteOutboxPublisher publisher;
 
     @BeforeEach
@@ -36,8 +46,66 @@ class DetectionRouteOutboxPublisherPersistenceTest {
     @AfterEach
     void tearDown() {
         jdbc.update("delete from t_detection_route_outbox where tenant_id = ?", "route-test");
+        jdbc.update("delete from t_detection_route_source where tenant_id = ?", "route-test");
         publisher.close();
         TenantContext.clear();
+    }
+
+    @Test
+    void newPartitionBatchCommitsInOrderAndReplaysFromRetainedOrLegacyHistory() {
+        var plans = org.mockito.Mockito.mock(DetectionRoutingPlanRegistry.class);
+        org.mockito.Mockito.when(plans.plan("route-test")).thenReturn(DetectionRoutingPlan.compile(List.of(), 8));
+        var routes = new DetectionRouteOutboxService(repository, plans, sourceRepository, null, "routed", transactionManager);
+        var batch = List.of(record(41, "a"), record(43, "b"));
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            assertTrue(routes.tryRouteNewBatch(batch));
+            tx.setRollbackOnly();
+        });
+        assertTrue(routes.tryRouteNewBatch(batch));
+        assertEquals(List.of("a", "b"), jdbc.queryForList("select source_event_id from t_detection_route_outbox "
+                + "where tenant_id='route-test' order by sequence_no", String.class));
+        assertFalse(routes.tryRouteNewBatch(batch));
+        // A receipt can outlive all its deliveries; older deliveries can also lack a receipt.
+        jdbc.update("delete from t_detection_route_outbox where tenant_id='route-test' and source_event_id='a'");
+        jdbc.update("delete from t_detection_route_source where tenant_id='route-test' and source_event_id='b'");
+        for (String old : List.of("a", "b")) {
+            assertFalse(routes.tryRouteNewBatch(List.of(record(50, old), record(51, "c"))));
+        }
+        assertFalse(routes.tryRouteNewBatch(List.of(record(50, "c"), record(51, "c"))));
+        assertEquals(1, jdbc.queryForObject("select count(*) from t_detection_route_source where tenant_id='route-test'",
+                Integer.class));
+    }
+
+    private static ConsumerRecord<String, String> record(long offset, String id) {
+        String json = """
+                {"eventId":"%s","tenantId":"route-test","timestamp":"2026-01-01T00:00:00Z","fields":{}}
+                """.formatted(id);
+        return new ConsumerRecord<>("test-batch", 0, offset, id, json);
+    }
+
+    @Test
+    void lateRouteCreationPreservesCommittedSourceAndDeliveryReceipts() {
+        var now = Instant.now();
+        var source = new DetectionRouteSourceEntity("route-test", "canonical", 0, 45L, "event-45",
+                "v2", "original-plan", 2, null, "ROUTED", null, now);
+        sourceRepository.saveAndFlush(source);
+        var competingSource = new DetectionRouteSourceEntity("route-test", "canonical", 0, 45L, "event-45",
+                "v2", "later-plan", 1, null, "DUPLICATE", null, now);
+        assertThrows(DataIntegrityViolationException.class, () -> sourceRepository.saveAndFlush(competingSource));
+        assertEquals("original-plan", sourceRepository.findByTenantIdAndSourceTopicAndSourcePartitionAndSourceOffset(
+                "route-test", "canonical", 0, 45L).orElseThrow().getPlanVersion());
+
+        try (var ignored = TenantContext.open("other-tenant")) {
+            assertTrue(sourceRepository.findByTenantIdAndSourceTopicAndSourcePartitionAndSourceOffset(
+                    "other-tenant", "canonical", 0, 45L).isEmpty());
+        }
+
+        var delivery = processing(1);
+        var competingDelivery = new DetectionRouteOutboxEntity(delivery.getDeliveryId(), "route-test", "event-45",
+                "v2", "later-plan", "STATELESS", "event", "event-45", "key-45", "canonical", 0, 45,
+                "socp-detection-routed-v2", "{}", now);
+        assertThrows(DataIntegrityViolationException.class, () -> repository.saveAndFlush(competingDelivery));
+        assertEquals("PROCESSING", load(delivery).getStatus());
     }
 
     @Test

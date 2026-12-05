@@ -1,16 +1,19 @@
 package com.socp.search.config.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socp.search.config.domain.SearchEvent;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.LinkedHashMap;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 
 /** Canonical identity helpers for the durable ingest boundary. */
 public final class IngestionEventIdentity {
@@ -20,8 +23,7 @@ public final class IngestionEventIdentity {
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .findAndRegisterModules()
-            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-            .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
 
     private IngestionEventIdentity() {
     }
@@ -34,22 +36,26 @@ public final class IngestionEventIdentity {
      */
     public static String fingerprint(SearchEvent event) {
         if (event == null) throw new IllegalArgumentException("event is required");
-        Map<String, Object> content = new LinkedHashMap<>();
         boolean generatedEventTime = event.fields() != null
                 && GENERATED_EVENT_TIME.equalsIgnoreCase(event.fields().get("event_time_generated"));
-        if (!generatedEventTime) {
-            content.put("timestamp", event.timestamp() == null ? null : event.timestamp().toString());
-        }
-        content.put("source", event.source());
-        content.put("host", event.host());
-        content.put("severity", event.severity());
-        content.put("msg", event.msg());
-        content.put("fields", sorted(event.fields()));
-        content.put("ecs", sorted(event.ecs()));
         try {
-            byte[] canonical = MAPPER.writeValueAsBytes(content);
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical);
-            return java.util.HexFormat.of().formatHex(digest);
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (var output = new DigestOutputStream(OutputStream.nullOutputStream(), digest);
+                 var json = MAPPER.createGenerator(output)) {
+                // Match the historical sorted JSON keys so retries match fingerprints already in storage.
+                json.writeStartObject();
+                writeFields(json, "ecs", event.ecs());
+                writeFields(json, "fields", event.fields());
+                json.writeStringField("host", event.host());
+                json.writeStringField("msg", event.msg());
+                json.writeStringField("severity", event.severity());
+                json.writeStringField("source", event.source());
+                if (!generatedEventTime) {
+                    json.writeStringField("timestamp", event.timestamp() == null ? null : event.timestamp().toString());
+                }
+                json.writeEndObject();
+            }
+            return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 is unavailable", impossible);
         } catch (Exception serializationFailure) {
@@ -74,12 +80,16 @@ public final class IngestionEventIdentity {
         }
     }
 
-    private static Map<String, String> sorted(Map<String, String> values) {
-        if (values == null || values.isEmpty()) return Map.of();
-        TreeMap<String, String> sorted = new TreeMap<>();
-        values.forEach((key, value) -> {
-            if (!TRANSIENT_FIELDS.contains(key)) sorted.put(key, value);
-        });
-        return sorted;
+    private static void writeFields(JsonGenerator json, String name,
+                                    Map<String, String> values) throws IOException {
+        json.writeObjectFieldStart(name);
+        if (values != null && !values.isEmpty()) {
+            String[] keys = values.keySet().toArray(String[]::new);
+            Arrays.sort(keys);
+            for (String key : keys) {
+                if (!TRANSIENT_FIELDS.contains(key)) json.writeStringField(key, values.get(key));
+            }
+        }
+        json.writeEndObject();
     }
 }

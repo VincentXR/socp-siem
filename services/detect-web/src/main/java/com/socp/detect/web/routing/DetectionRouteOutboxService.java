@@ -15,6 +15,7 @@ import com.socp.rule.partition.DetectionDelivery;
 import com.socp.rule.partition.DetectionRoutingKey;
 import com.socp.rule.partition.RoutingDimension;
 import com.socp.rule.util.Json;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -24,6 +25,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -115,6 +117,62 @@ public class DetectionRouteOutboxService {
         }
     }
 
+    static final int MAX_SOURCE_BATCH = 32;
+
+    /**
+     * Persist a partition's fresh same-tenant prefix in input order. A replay or
+     * mixed batch uses the single-record path, which resolves historical plans
+     * and malformed input separately. A write conflict rolls back the full batch.
+     */
+    boolean tryRouteNewBatch(List<ConsumerRecord<String, String>> records) {
+        if (records.size() < 2 || records.size() > MAX_SOURCE_BATCH || sourceRepository == null) return false;
+        var first = records.getFirst();
+        var inputs = new ArrayList<PreparedSource>(records.size());
+        var offsets = new ArrayList<Long>(records.size());
+        var ids = new HashSet<String>();
+        String tenant = null;
+        long previous = -1;
+        for (var record : records) {
+            if (!first.topic().equals(record.topic()) || first.partition() != record.partition()
+                    || record.offset() <= previous) return false;
+            try {
+                var canonical = parseObject(record.value());
+                var context = context(canonical, record.topic(), record.partition(), record.offset());
+                if ((tenant != null && !tenant.equals(context.tenant())) || !ids.add(context.sourceEventId())) {
+                    return false;
+                }
+                tenant = context.tenant();
+                inputs.add(new PreparedSource(canonical, context));
+                offsets.add(record.offset());
+                previous = record.offset();
+            } catch (MalformedCanonicalEventException malformed) {
+                return false;
+            }
+        }
+        String owner = inputs.getFirst().context().tenant();
+        return TenantContext.callWith(owner, () -> {
+            if (topologyGuard != null) topologyGuard.pinIfNeeded(owner, () -> plans.freshPlan(owner));
+            return inTransaction(() -> {
+                if (sourceRepository.hasRoutingHistoryByTenantId(owner, first.topic(), first.partition(), offsets, ids)) {
+                    return false;
+                }
+                var plan = pinnedPlan(owner);
+                var deliveries = new ArrayList<DetectionRouteOutboxEntity>();
+                var receipts = new ArrayList<DetectionRouteSourceEntity>(inputs.size());
+                for (var input : inputs) {
+                    var result = fanOut(input.canonical(), input.context(), plan, deliveries);
+                    receipts.add(sourceReceipt(input.context(), plan.routingVersion(), plan.version(),
+                            result.deliveryCount(), result.missingDimensions(), "ROUTED", null));
+                }
+                repository.saveAll(deliveries);
+                sourceRepository.saveAll(receipts);
+                return true;
+            });
+        });
+    }
+
+    private record PreparedSource(ObjectNode canonical, RouteContext context) {}
+
     private RouteResult materialize(ObjectNode canonical, RouteContext context) {
         if (sourceRepository != null) {
             var receipt = sourceRepository
@@ -170,13 +228,27 @@ public class DetectionRouteOutboxService {
                     first.getPlanVersion(), duplicateDeliveries.size(), List.of(), false);
         }
 
-        DetectionRoutingPlan plan = plans.plan(context.tenant());
+        var plan = pinnedPlan(context.tenant());
+        var rows = new ArrayList<DetectionRouteOutboxEntity>();
+        var result = fanOut(canonical, context, plan, rows);
+        repository.saveAllAndFlush(rows);
+        persistSourceReceipt(context, plan.routingVersion(), plan.version(),
+                result.deliveryCount(), result.missingDimensions(), "ROUTED", null);
+        return result;
+    }
+
+    private DetectionRoutingPlan pinnedPlan(String tenant) {
+        DetectionRoutingPlan plan = plans.plan(tenant);
         if (!plan.supported()) {
             throw new DetectionRoutingPlan.UnsupportedRoutingPlanException(
                     String.join("; ", plan.allErrors()));
         }
-        pinTopology(context.tenant(), plan);
+        pinTopology(tenant, plan);
+        return plan;
+    }
 
+    private RouteResult fanOut(ObjectNode canonical, RouteContext context, DetectionRoutingPlan plan,
+                               List<DetectionRouteOutboxEntity> rows) {
         List<String> dimensions = plan.dimensionsForSource(context.event().source());
         List<String> missing = new ArrayList<>();
         List<ResolvedRoute> stateful = new ArrayList<>();
@@ -198,7 +270,6 @@ public class DetectionRouteOutboxService {
         }
 
         Instant now = Instant.now();
-        List<DetectionRouteOutboxEntity> rows = new ArrayList<>(routes.size());
         for (ResolvedRoute route : routes) {
             String deliveryId = DetectionDelivery.deliveryId(
                     context.tenant(), context.sourceEventId(), plan.routingVersion(),
@@ -214,13 +285,6 @@ public class DetectionRouteOutboxService {
                     context.sourceTopic(), context.sourcePartition(), context.sourceOffset(),
                     deliveryTopic, payload, now));
         }
-        // One transaction owns the complete fan-out. A concurrent duplicate
-        // may lose on the deterministic delivery ids; source redelivery then
-        // observes the committed frozen rows above instead of exposing a
-        // partially recomputed plan.
-        repository.saveAllAndFlush(rows);
-        persistSourceReceipt(context, plan.routingVersion(), plan.version(),
-                routes.size(), missing, "ROUTED", null);
         return new RouteResult(context.tenant(), context.sourceEventId(),
                 plan.version(), routes.size(), List.copyOf(missing), false);
     }
@@ -230,13 +294,19 @@ public class DetectionRouteOutboxService {
                                       List<String> missingDimensions, String status,
                                       String reason) {
         if (sourceRepository == null) return;
-        sourceRepository.saveAndFlush(new DetectionRouteSourceEntity(
+        sourceRepository.saveAndFlush(sourceReceipt(context, routingVersion, planVersion,
+                deliveryCount, missingDimensions, status, reason));
+    }
+
+    private static DetectionRouteSourceEntity sourceReceipt(RouteContext context, String routingVersion,
+            String planVersion, int deliveryCount, List<String> missingDimensions, String status, String reason) {
+        return new DetectionRouteSourceEntity(
                 context.tenant(), context.sourceTopic(), context.sourcePartition(),
                 context.sourceOffset(), context.sourceEventId(), routingVersion,
                 planVersion, deliveryCount,
                 missingDimensions == null || missingDimensions.isEmpty()
                         ? null : String.join(",", missingDimensions),
-                status, reason == null ? null : truncate(reason), Instant.now()));
+                status, reason == null ? null : truncate(reason), Instant.now());
     }
 
     private RouteResult receiptResult(DetectionRouteSourceEntity receipt) {
