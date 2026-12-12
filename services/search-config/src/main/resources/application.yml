@@ -103,6 +103,10 @@ socp:
     bootstrap: ${SOCP_KAFKA_BOOTSTRAP:localhost:9092}
     topic: ${SOCP_KAFKA_TOPIC:socp-events}
     enabled: ${SOCP_KAFKA_ENABLED:true}
+    # Linger stays 0 by default so claimed outbox cohorts send immediately;
+    # deployments can opt into bounded batch accumulation without changing acks=all.
+    linger-ms: ${SOCP_KAFKA_LINGER_MS:0}
+    batch-size-bytes: ${SOCP_KAFKA_BATCH_SIZE_BYTES:65536}
   detect:
     url: ${SOCP_DETECT_URL:http://localhost:18082}
   ingest:
@@ -114,6 +118,12 @@ socp:
       max-body-bytes: ${SOCP_INGEST_MAX_BODY_BYTES:16777216}
       max-events: ${SOCP_INGEST_MAX_EVENTS:1000}
       max-event-bytes: ${SOCP_INGEST_MAX_EVENT_BYTES:262144}
+    backpressure:
+      # 0 disables admission control. Sampled independently of the publisher,
+      # so API and worker roles can run in separate processes.
+      pending-limit: ${SOCP_INGEST_BACKPRESSURE_PENDING_LIMIT:100000}
+      # Keep sampling on a seconds scale so admission control stays lightweight.
+      sample-interval-ms: ${SOCP_INGEST_BACKPRESSURE_SAMPLE_MS:5000}
     monitor:
       idle-ttl-ms: ${SOCP_INGEST_MONITOR_IDLE_TTL_MS:86400000}
       max-entries: ${SOCP_INGEST_MONITOR_MAX_ENTRIES:10000}
@@ -125,6 +135,7 @@ socp:
       cohort-concurrency: ${SOCP_INGEST_OUTBOX_COHORT_CONCURRENCY:4}
       max-drain-rounds: ${SOCP_INGEST_OUTBOX_MAX_DRAIN_ROUNDS:256}
       max-drain-duration-ms: ${SOCP_INGEST_OUTBOX_MAX_DRAIN_DURATION_MS:2000}
+      backlog-metrics-interval-ms: ${SOCP_INGEST_OUTBOX_BACKLOG_METRICS_MS:5000}
       max-attempts: ${SOCP_INGEST_OUTBOX_MAX_ATTEMPTS:12}
       retention-ms: ${SOCP_INGEST_OUTBOX_RETENTION_MS:2592000000}
       cleanup-batch-size: ${SOCP_INGEST_OUTBOX_CLEANUP_BATCH_SIZE:1000}
@@ -139,6 +150,10 @@ socp:
       cleanup-initial-delay-ms: ${SOCP_INGEST_QUARANTINE_CLEANUP_INITIAL_DELAY_MS:60000}
   os-indexer:
     retry-backoff-ms: ${SOCP_OS_INDEXER_RETRY_BACKOFF_MS:1000}
+    # Concurrent partition bulk writes per poll; offsets still commit per
+    # partition only after a durable bulk acknowledgement.
+    concurrency: ${SOCP_OS_INDEXER_CONCURRENCY:6}
+    max-poll-records: ${SOCP_OS_INDEXER_MAX_POLL_RECORDS:1000}
   opensearch:
     enabled: ${SOCP_OPENSEARCH_ENABLED:true}
     index-shards: ${SOCP_OPENSEARCH_INDEX_SHARDS:1}

@@ -925,6 +925,8 @@ class IngestionOutboxPublisherTest {
         assertEquals(2, operationCount(registry, "selection", "success"));
         assertEquals(2, operationCount(registry, "drain", "success"));
         assertEquals(1, operationCount(registry, "stale", "success"));
+        assertEquals(1, operationCount(registry, "exhausted", "success"));
+        assertEquals(1, operationCount(registry, "backlog_metrics", "success"));
     }
 
     @Test

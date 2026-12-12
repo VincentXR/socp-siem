@@ -35,6 +35,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 
 /**
  * Replayable Kafka-to-OpenSearch indexer.
@@ -57,6 +62,8 @@ public class OsIndexerConsumer {
 
     private final boolean indexerEnabled;
     private final long retryBackoffMs;
+    private final int partitionConcurrency;
+    private final int maxPollRecords;
 
     private final OsEventWriter osWriter;
     private final KafkaProperties kafkaProperties;
@@ -82,6 +89,8 @@ public class OsIndexerConsumer {
         this.kafkaProperties = kafkaProperties;
         this.indexerEnabled = properties.isEnabled();
         this.retryBackoffMs = properties.getRetryBackoffMs();
+        this.partitionConcurrency = properties.getConcurrency();
+        this.maxPollRecords = properties.getMaxPollRecords();
         this.meterRegistry = meterRegistry;
     }
 
@@ -136,12 +145,13 @@ public class OsIndexerConsumer {
     boolean processRecords(KafkaConsumer<String, String> consumer,
                            ConsumerRecords<String, String> records) {
         recordMetric("consume", records.count());
+        Map<TopicPartition, PartitionOutcome> outcomes = indexPartitions(records);
         Map<TopicPartition, OffsetAndMetadata> completed = new HashMap<>();
         long committedRecords = 0L;
         boolean allCompleted = true;
         for (TopicPartition partition : records.partitions()) {
             List<ConsumerRecord<String, String>> partitionRecords = records.records(partition);
-            PartitionOutcome outcome = processPartitionOutcome(partitionRecords);
+            PartitionOutcome outcome = outcomes.get(partition);
             long firstOffset = partitionRecords.getFirst().offset();
             if (outcome.nextOffset() > firstOffset) {
                 completed.put(partition, new OffsetAndMetadata(outcome.nextOffset()));
@@ -163,6 +173,49 @@ public class OsIndexerConsumer {
             }
         }
         return allCompleted;
+    }
+
+    /**
+     * Partition bulks are independent durable writes, so they run concurrently;
+     * every consumer interaction stays on the poll thread. The executor close
+     * joins all tasks before a failure propagates, so a restarted consumer never
+     * races an in-flight bulk from this poll.
+     */
+    private Map<TopicPartition, PartitionOutcome> indexPartitions(ConsumerRecords<String, String> records) {
+        Map<TopicPartition, PartitionOutcome> outcomes = new HashMap<>();
+        if (partitionConcurrency <= 1 || records.partitions().size() <= 1) {
+            for (TopicPartition partition : records.partitions()) {
+                outcomes.put(partition, processPartitionOutcome(records.records(partition)));
+            }
+            return outcomes;
+        }
+        Semaphore permits = new Semaphore(partitionConcurrency);
+        Map<TopicPartition, Future<PartitionOutcome>> futures = new HashMap<>();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (TopicPartition partition : records.partitions()) {
+                List<ConsumerRecord<String, String>> partitionRecords = records.records(partition);
+                futures.put(partition, executor.submit(() -> {
+                    permits.acquire();
+                    try {
+                        return processPartitionOutcome(partitionRecords);
+                    } finally {
+                        permits.release();
+                    }
+                }));
+            }
+            for (Map.Entry<TopicPartition, Future<PartitionOutcome>> entry : futures.entrySet()) {
+                try {
+                    outcomes.put(entry.getKey(), entry.getValue().get());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("partition indexing interrupted", interrupted);
+                } catch (ExecutionException failed) {
+                    if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
+                    throw new IllegalStateException("partition indexing failed", failed.getCause());
+                }
+            }
+        }
+        return outcomes;
     }
 
     private void backoffAfterFailure() {
@@ -365,7 +418,7 @@ public class OsIndexerConsumer {
 
     private java.util.Properties consumerProperties() {
         return KafkaClientSupport.reliableConsumer(kafkaProperties.getBootstrap(),
-                "socp-os-indexer", "earliest", 500);
+                "socp-os-indexer", "earliest", maxPollRecords);
     }
 
     private static SearchEvent toEvent(Map<String, Object> value, String fallbackId) {

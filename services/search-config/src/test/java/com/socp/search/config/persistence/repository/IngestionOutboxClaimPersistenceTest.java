@@ -691,6 +691,37 @@ class IngestionOutboxClaimPersistenceTest {
         }
     }
 
+    @Test void statusCountsAndOldestTimestampsSeparateActiveAndTerminalRows() {
+        Instant older = BASE.minusSeconds(120);
+        Instant newer = BASE.minusSeconds(30);
+        Instant deadAt = BASE.minusSeconds(60);
+        jdbc.update("insert into t_ingestion_outbox "
+                + "(id, tenant_id, event_id, routing_key, payload, status, attempts, next_attempt_at, created_at, updated_at) "
+                + "values ('p-old', 'tenant-a', 'p-old', 'k1', '{}', 'PENDING', 0, ?, ?, ?)",
+                Timestamp.from(BASE), Timestamp.from(older), Timestamp.from(older));
+        jdbc.update("insert into t_ingestion_outbox "
+                + "(id, tenant_id, event_id, routing_key, payload, status, attempts, next_attempt_at, created_at, updated_at) "
+                + "values ('p-new', 'tenant-a', 'p-new', 'k2', '{}', 'PENDING', 0, ?, ?, ?)",
+                Timestamp.from(BASE), Timestamp.from(newer), Timestamp.from(newer));
+        jdbc.update("insert into t_ingestion_outbox "
+                + "(id, tenant_id, event_id, routing_key, payload, status, attempts, next_attempt_at, created_at, updated_at) "
+                + "values ('d-1', 'tenant-a', 'd-1', 'k3', '{}', 'DEAD', 12, ?, ?, ?)",
+                Timestamp.from(BASE), Timestamp.from(older), Timestamp.from(deadAt));
+        jdbc.update("insert into t_ingestion_outbox "
+                + "(id, tenant_id, event_id, routing_key, payload, status, attempts, next_attempt_at, published_at, created_at, updated_at) "
+                + "values ('pub-1', 'tenant-a', 'pub-1', 'k4', '{}', 'PUBLISHED', 1, ?, ?, ?, ?)",
+                Timestamp.from(BASE), Timestamp.from(BASE), Timestamp.from(older.minusSeconds(60)), Timestamp.from(BASE));
+
+        assertEquals(2L, repository.countByStatus("PENDING"));
+        assertEquals(1L, repository.countByStatus("DEAD"));
+        assertEquals(1L, repository.countByStatus("PUBLISHED"));
+        assertEquals(0L, repository.countByStatus("PROCESSING"));
+        assertEquals(older, repository.findOldestCreatedAtByStatus("PENDING"));
+        assertEquals(deadAt, repository.findOldestUpdatedAtByStatus("DEAD"));
+        assertEquals(older.minusSeconds(60), repository.findOldestCreatedAtByStatus("PUBLISHED"));
+        assertNull(repository.findOldestCreatedAtByStatus("PROCESSING"));
+    }
+
     private void rejectOldOwner(String id) {
         assertEquals(0, repository.markPublished(id, BASE.plusSeconds(5), "old-owner"));
         assertEquals(0, repository.scheduleRetry(id, BASE.plusSeconds(6), "late retry", BASE.plusSeconds(5), "old-owner"));

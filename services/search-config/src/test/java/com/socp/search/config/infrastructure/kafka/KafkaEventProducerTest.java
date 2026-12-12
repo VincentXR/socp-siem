@@ -68,6 +68,19 @@ class KafkaEventProducerTest {
     }
 
     @Test
+    void nonZeroLingerAndBatchSizeKeepKafka4DeliveryTimeoutInvariant() {
+        KafkaProperties properties = new KafkaProperties();
+        properties.setBootstrap("127.0.0.1:1");
+        properties.setLingerMs(25);
+        properties.setBatchSizeBytes(131_072);
+        KafkaEventProducer transport = new KafkaEventProducer(properties);
+        assertThat(transport.acknowledgementTimeoutMillis()).isEqualTo(30_025L);
+        KafkaProducer<String, String> actual = ReflectionTestUtils.invokeMethod(transport, "producer");
+        assertThat(actual).isNotNull();
+        actual.close(java.time.Duration.ZERO);
+    }
+
+    @Test
     void publishInjectsAChildSpanOfTheStoredContext() throws Exception {
         KafkaEventProducer producer = producerWith(true);
 

@@ -91,18 +91,26 @@ public class IngestionCommitService {
 
         List<SearchEvent> newEvents = new ArrayList<>();
         List<SearchEvent> outboxEvents = new ArrayList<>();
+        Map<String, String> computedFingerprints = null;
         for (SearchEvent event : distinct.values()) {
             List<SearchEventEntity> persisted = persistedById.getOrDefault(event.eventId(), List.of());
-            if (!persisted.isEmpty()) {
-                assertPersistedCompatible(event, persisted);
-            } else {
-                newEvents.add(event);
-            }
-
             List<IngestionOutboxEvent> existingOutbox =
                     outboxById.getOrDefault(event.eventId(), List.of());
+            String expectedFingerprint = (!persisted.isEmpty() || !existingOutbox.isEmpty())
+                    ? IngestionEventIdentity.fingerprint(event)
+                    : null;
+            if (!persisted.isEmpty()) {
+                assertPersistedCompatible(event, expectedFingerprint, persisted);
+            } else {
+                newEvents.add(event);
+                if (expectedFingerprint != null) {
+                    if (computedFingerprints == null) computedFingerprints = new HashMap<>();
+                    computedFingerprints.put(event.eventId(), expectedFingerprint);
+                }
+            }
+
             if (!existingOutbox.isEmpty()) {
-                assertOutboxCompatible(event, existingOutbox);
+                assertOutboxCompatible(event, expectedFingerprint, existingOutbox);
             } else {
                 // Repair a legacy event whose outbox row is missing, as well as
                 // create the normal publication intent for a new event.
@@ -110,7 +118,10 @@ public class IngestionCommitService {
             }
         }
 
-        persistBatch(newEvents, outboxEvents, traceparent);
+        if (newEvents.isEmpty() && outboxEvents.isEmpty()) {
+            return new CommitResult(events.size(), 0, events.size(), 0);
+        }
+        persistBatch(newEvents, outboxEvents, computedFingerprints, traceparent);
 
         Runnable afterCommitHook = () -> {
             if (!newEvents.isEmpty()) searchStore.rememberBatch(newEvents);
@@ -132,7 +143,8 @@ public class IngestionCommitService {
                 Math.max(0, outboxEvents.size() - newEvents.size()));
     }
 
-    private void persistBatch(List<SearchEvent> newEvents, List<SearchEvent> outboxEvents, String traceparent) {
+    private void persistBatch(List<SearchEvent> newEvents, List<SearchEvent> outboxEvents,
+                              Map<String, String> computedFingerprints, String traceparent) {
         // Keep batching local to this atomic ingress transaction. Manually
         // constructed unit-test adapters retain their repository-only behavior.
         org.hibernate.Session session = entityManager == null ? null : entityManager.unwrap(org.hibernate.Session.class);
@@ -140,7 +152,9 @@ public class IngestionCommitService {
         if (session != null) session.setJdbcBatchSize(32);
         try {
             if (!newEvents.isEmpty()) {
-                eventRepository.saveAll(newEvents.stream().map(SearchStore::toEntity).toList());
+                eventRepository.saveAll(newEvents.stream().map(event -> SearchStore.toEntity(
+                        event, computedFingerprints == null ? null : computedFingerprints.get(event.eventId())))
+                        .toList());
             }
             if (!outboxEvents.isEmpty()) {
                 outboxRepository.saveAll(outboxEvents.stream().map(event -> IngestionOutboxEvent.pending(
@@ -172,8 +186,8 @@ public class IngestionCommitService {
         return IngestionEventIdentity.fingerprint(left).equals(IngestionEventIdentity.fingerprint(right));
     }
 
-    private static void assertPersistedCompatible(SearchEvent incoming, List<SearchEventEntity> persisted) {
-        String expected = IngestionEventIdentity.fingerprint(incoming);
+    private static void assertPersistedCompatible(SearchEvent incoming, String expected,
+                                                  List<SearchEventEntity> persisted) {
         for (SearchEventEntity entity : persisted) {
             String actual = entity.getPayloadFingerprint();
             if (actual == null || actual.isBlank()) {
@@ -183,8 +197,8 @@ public class IngestionCommitService {
         }
     }
 
-    private static void assertOutboxCompatible(SearchEvent incoming, List<IngestionOutboxEvent> persisted) {
-        String expected = IngestionEventIdentity.fingerprint(incoming);
+    private static void assertOutboxCompatible(SearchEvent incoming, String expected,
+                                               List<IngestionOutboxEvent> persisted) {
         for (IngestionOutboxEvent outbox : persisted) {
             String actual = IngestionEventIdentity.fingerprintPayload(outbox.getPayload());
             if (!Objects.equals(expected, actual)) {

@@ -76,6 +76,10 @@ public final class IngestionEventIdentity {
 
     private static Map<String, String> sorted(Map<String, String> values) {
         if (values == null || values.isEmpty()) return Map.of();
+        if (values.size() == 1) {
+            Map.Entry<String, String> entry = values.entrySet().iterator().next();
+            return TRANSIENT_FIELDS.contains(entry.getKey()) ? Map.of() : values;
+        }
         TreeMap<String, String> sorted = new TreeMap<>();
         values.forEach((key, value) -> {
             if (!TRANSIENT_FIELDS.contains(key)) sorted.put(key, value);
