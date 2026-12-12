@@ -7,18 +7,23 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+
+import org.springframework.kafka.support.SendResult;
 
 /** Claims durable audit rows and publishes them with replay-safe event IDs as Kafka keys. */
 public final class AuditOutboxPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(AuditOutboxPublisher.class);
+    private static final Duration STALE_RECOVERY_INTERVAL = Duration.ofSeconds(30);
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
@@ -27,6 +32,7 @@ public final class AuditOutboxPublisher {
     private final int batchSize;
     private final int maxAttempts;
     private final Duration claimTimeout;
+    private volatile Instant nextStaleRecoveryAt = Instant.EPOCH;
 
     public AuditOutboxPublisher(JdbcTemplate jdbc, PlatformTransactionManager transactionManager,
                                 KafkaTemplate<String, String> kafka, String topic,
@@ -42,21 +48,43 @@ public final class AuditOutboxPublisher {
     }
 
     public void publishPending() {
-        for (Claim claim : claimBatch()) {
+        List<Claim> claims = claimBatch();
+        if (claims.isEmpty()) return;
+        List<InFlight> inFlight = new ArrayList<>(claims.size());
+        for (Claim claim : claims) {
             try {
-                kafka.send(topic, claim.eventId(), claim.payload()).get(5, TimeUnit.SECONDS);
-                int updated = jdbc.update("""
-                        UPDATE t_audit_outbox
-                           SET status='PUBLISHED', published_at=?, claim_token=NULL,
-                               claimed_at=NULL, last_error=NULL
-                         WHERE event_id=? AND status='PROCESSING' AND claim_token=?
-                        """, Timestamp.from(Instant.now()), claim.eventId(), claim.token());
-                if (updated != 1) {
-                    log.warn("Audit outbox acknowledgement lost claim eventId={}", claim.eventId());
-                }
+                CompletableFuture<SendResult<String, String>> future = kafka.send(topic, claim.eventId(), claim.payload());
+                inFlight.add(new InFlight(claim, future));
+            } catch (RuntimeException failure) {
+                release(claim, failure);
+            }
+        }
+        List<Claim> succeeded = new ArrayList<>(inFlight.size());
+        for (InFlight entry : inFlight) {
+            try {
+                entry.future().get(5, TimeUnit.SECONDS);
+                succeeded.add(entry.claim());
             } catch (Exception failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-                release(claim, failure);
+                release(entry.claim(), failure);
+            }
+        }
+        if (succeeded.isEmpty()) return;
+        Timestamp publishedAt = Timestamp.from(Instant.now());
+        List<Object[]> ackArgs = new ArrayList<>(succeeded.size());
+        for (Claim claim : succeeded) {
+            ackArgs.add(new Object[]{publishedAt, claim.eventId(), claim.token()});
+        }
+        int[] counts = jdbc.batchUpdate("""
+                UPDATE t_audit_outbox
+                   SET status='PUBLISHED', published_at=?, claim_token=NULL,
+                       claimed_at=NULL, last_error=NULL
+                 WHERE event_id=? AND status='PROCESSING' AND claim_token=?
+                """, ackArgs);
+        for (int i = 0; i < succeeded.size(); i++) {
+            int updated = i < counts.length ? counts[i] : 0;
+            if (updated != 1 && updated != Statement.SUCCESS_NO_INFO) {
+                log.warn("Audit outbox acknowledgement lost claim eventId={}", succeeded.get(i).eventId());
             }
         }
     }
@@ -64,27 +92,52 @@ public final class AuditOutboxPublisher {
     List<Claim> claimBatch() {
         List<Claim> claimed = transactions.execute(status -> {
             Instant now = Instant.now();
-            List<Row> rows = jdbc.query("""
+            Timestamp nowTs = Timestamp.from(now);
+            List<Row> rows = new ArrayList<>(jdbc.query("""
                     SELECT event_id, payload, attempt_count
                       FROM t_audit_outbox
-                     WHERE (status='PENDING' AND next_attempt_at <= ?)
-                        OR (status='PROCESSING' AND claimed_at < ?)
-                     ORDER BY created_at
+                     WHERE status='PENDING' AND next_attempt_at <= ?
+                     ORDER BY next_attempt_at, created_at
                      LIMIT ?
                      FOR UPDATE SKIP LOCKED
                     """, (rs, rowNum) -> new Row(
                             rs.getString("event_id"), rs.getString("payload"),
                             rs.getInt("attempt_count")),
-                    Timestamp.from(now), Timestamp.from(now.minus(claimTimeout)), batchSize);
-            List<Claim> result = new ArrayList<>(rows.size());
+                    nowTs, batchSize));
+            int remaining = batchSize - rows.size();
+            if (remaining > 0 && !now.isBefore(nextStaleRecoveryAt)) {
+                rows.addAll(jdbc.query("""
+                        SELECT event_id, payload, attempt_count
+                          FROM t_audit_outbox
+                         WHERE status='PROCESSING' AND claimed_at < ?
+                         ORDER BY claimed_at, created_at
+                         LIMIT ?
+                         FOR UPDATE SKIP LOCKED
+                        """, (rs, rowNum) -> new Row(
+                                rs.getString("event_id"), rs.getString("payload"),
+                                rs.getInt("attempt_count")),
+                        Timestamp.from(now.minus(claimTimeout)), remaining));
+                nextStaleRecoveryAt = now.plus(STALE_RECOVERY_INTERVAL);
+            }
+            if (rows.isEmpty()) return List.of();
+            List<Claim> candidates = new ArrayList<>(rows.size());
+            List<Object[]> claimArgs = new ArrayList<>(rows.size());
             for (Row row : rows) {
                 String token = UUID.randomUUID().toString();
-                int updated = jdbc.update("""
-                        UPDATE t_audit_outbox
-                           SET status='PROCESSING', claim_token=?, claimed_at=?
-                         WHERE event_id=?
-                        """, token, Timestamp.from(now), row.eventId());
-                if (updated == 1) result.add(new Claim(row.eventId(), row.payload(), row.attempts(), token));
+                candidates.add(new Claim(row.eventId(), row.payload(), row.attempts(), token));
+                claimArgs.add(new Object[]{token, nowTs, row.eventId()});
+            }
+            int[] counts = jdbc.batchUpdate("""
+                    UPDATE t_audit_outbox
+                       SET status='PROCESSING', claim_token=?, claimed_at=?
+                     WHERE event_id=?
+                    """, claimArgs);
+            List<Claim> result = new ArrayList<>(candidates.size());
+            for (int i = 0; i < candidates.size(); i++) {
+                int updated = i < counts.length ? counts[i] : 0;
+                if (updated == 1 || updated == Statement.SUCCESS_NO_INFO) {
+                    result.add(candidates.get(i));
+                }
             }
             return result;
         });
@@ -109,6 +162,9 @@ public final class AuditOutboxPublisher {
     }
 
     record Claim(String eventId, String payload, int attempts, String token) {
+    }
+
+    private record InFlight(Claim claim, CompletableFuture<SendResult<String, String>> future) {
     }
 
     private record Row(String eventId, String payload, int attempts) {
