@@ -235,6 +235,8 @@ public class AlarmDeliveryPublisher {
 
     private static final int CLICKHOUSE_BATCH_SIZE = 32;
 
+    private record CohortWork(String tenant, List<AlarmDelivery> rows, boolean clickhouseBatch) { }
+
     private void deliverCohorts(List<AlarmDelivery> pending, long deadline) {
         var clickhouseByTenant = new java.util.LinkedHashMap<String, java.util.List<AlarmDelivery>>();
         var other = new java.util.ArrayList<AlarmDelivery>(pending.size());
@@ -245,27 +247,39 @@ public class AlarmDeliveryPublisher {
                 other.add(row);
             }
         }
+        var clickhouseCohorts = new java.util.ArrayList<CohortWork>();
+        for (var entry : clickhouseByTenant.entrySet()) {
+            String tenant = entry.getKey();
+            List<AlarmDelivery> rows = entry.getValue();
+            for (int start = 0; start < rows.size(); start += CLICKHOUSE_BATCH_SIZE) {
+                int end = Math.min(rows.size(), start + CLICKHOUSE_BATCH_SIZE);
+                clickhouseCohorts.add(new CohortWork(tenant, List.copyOf(rows.subList(start, end)), true));
+            }
+        }
+        var otherCohorts = new java.util.ArrayList<CohortWork>();
+        for (int start = 0; start < other.size();) {
+            String tenant = other.get(start).getTenantId();
+            int end = start + 1;
+            while (end < other.size() && end - start < cohortSize
+                    && tenant.equals(other.get(end).getTenantId())) end++;
+            otherCohorts.add(new CohortWork(tenant, List.copyOf(other.subList(start, end)), false));
+            start = end;
+        }
+        // Interleave non-ClickHouse and ClickHouse cohorts so slow ClickHouse
+        // batches cannot occupy all cohort permits and starve other destinations.
+        var schedule = new java.util.ArrayList<CohortWork>(otherCohorts.size() + clickhouseCohorts.size());
+        int otherIdx = 0;
+        int ckIdx = 0;
+        while (otherIdx < otherCohorts.size() || ckIdx < clickhouseCohorts.size()) {
+            if (otherIdx < otherCohorts.size()) schedule.add(otherCohorts.get(otherIdx++));
+            if (ckIdx < clickhouseCohorts.size()) schedule.add(clickhouseCohorts.get(ckIdx++));
+        }
         var completions = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Void>>();
         try {
-            for (var entry : clickhouseByTenant.entrySet()) {
-                String tenant = entry.getKey();
-                List<AlarmDelivery> rows = entry.getValue();
-                for (int start = 0; start < rows.size(); start += CLICKHOUSE_BATCH_SIZE) {
-                    int end = Math.min(rows.size(), start + CLICKHOUSE_BATCH_SIZE);
-                    if (!submitCohort(completions, tenant, List.copyOf(rows.subList(start, end)), deadline, true)) {
-                        return;
-                    }
-                }
-            }
-            for (int start = 0; start < other.size();) {
-                String tenant = other.get(start).getTenantId();
-                int end = start + 1;
-                while (end < other.size() && end - start < cohortSize
-                        && tenant.equals(other.get(end).getTenantId())) end++;
-                if (!submitCohort(completions, tenant, List.copyOf(other.subList(start, end)), deadline, false)) {
+            for (CohortWork work : schedule) {
+                if (!submitCohort(completions, work.tenant(), work.rows(), deadline, work.clickhouseBatch())) {
                     return;
                 }
-                start = end;
             }
         } finally {
             java.util.concurrent.CompletableFuture.allOf(

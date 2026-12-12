@@ -93,19 +93,10 @@ public final class AuditOutboxPublisher {
         List<Claim> claimed = transactions.execute(status -> {
             Instant now = Instant.now();
             Timestamp nowTs = Timestamp.from(now);
-            List<Row> rows = new ArrayList<>(jdbc.query("""
-                    SELECT event_id, payload, attempt_count
-                      FROM t_audit_outbox
-                     WHERE status='PENDING' AND next_attempt_at <= ?
-                     ORDER BY next_attempt_at, created_at
-                     LIMIT ?
-                     FOR UPDATE SKIP LOCKED
-                    """, (rs, rowNum) -> new Row(
-                            rs.getString("event_id"), rs.getString("payload"),
-                            rs.getInt("attempt_count")),
-                    nowTs, batchSize));
-            int remaining = batchSize - rows.size();
-            if (remaining > 0 && !now.isBefore(nextStaleRecoveryAt)) {
+            List<Row> rows = new ArrayList<>();
+            // Run periodic stale-claim recovery independently of pending page
+            // saturation so expired claims cannot starve behind full pages.
+            if (!now.isBefore(nextStaleRecoveryAt)) {
                 rows.addAll(jdbc.query("""
                         SELECT event_id, payload, attempt_count
                           FROM t_audit_outbox
@@ -116,8 +107,22 @@ public final class AuditOutboxPublisher {
                         """, (rs, rowNum) -> new Row(
                                 rs.getString("event_id"), rs.getString("payload"),
                                 rs.getInt("attempt_count")),
-                        Timestamp.from(now.minus(claimTimeout)), remaining));
+                        Timestamp.from(now.minus(claimTimeout)), batchSize));
                 nextStaleRecoveryAt = now.plus(STALE_RECOVERY_INTERVAL);
+            }
+            int remaining = batchSize - rows.size();
+            if (remaining > 0) {
+                rows.addAll(jdbc.query("""
+                        SELECT event_id, payload, attempt_count
+                          FROM t_audit_outbox
+                         WHERE status='PENDING' AND next_attempt_at <= ?
+                         ORDER BY next_attempt_at, created_at
+                         LIMIT ?
+                         FOR UPDATE SKIP LOCKED
+                        """, (rs, rowNum) -> new Row(
+                                rs.getString("event_id"), rs.getString("payload"),
+                                rs.getInt("attempt_count")),
+                        nowTs, remaining));
             }
             if (rows.isEmpty()) return List.of();
             List<Claim> candidates = new ArrayList<>(rows.size());

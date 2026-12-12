@@ -73,11 +73,10 @@ public interface RuleChangeOutboxRepository extends TenantScopedRepository<RuleC
             + "with candidates as ("
             + "  select queued.id from ("
             + "    select id, updated_at from t_rule_change_outbox "
-            + "    where status = 'PENDING' and attempts >= :maxAttempts "
-            + "    order by updated_at, id limit :batchSize offset 0"
-            + "  ) selected "
-            + "  join t_rule_change_outbox queued on queued.id = selected.id "
-            + "  order by selected.updated_at, selected.id for update of queued skip locked"
+            + "    where status = 'PENDING' and attempts >= :maxAttempts offset 0"
+            + "  ) eligible "
+            + "  join t_rule_change_outbox queued on queued.id = eligible.id "
+            + "  order by eligible.updated_at, eligible.id limit :batchSize for update of queued skip locked"
             + ") select id from candidates) "
             + "and status = 'PENDING' and attempts >= :maxAttempts", nativeQuery = true)
     int markExhaustedBatch(@Param("maxAttempts") int maxAttempts, @Param("reason") String reason, @Param("now") Instant now, @Param("batchSize") int batchSize);

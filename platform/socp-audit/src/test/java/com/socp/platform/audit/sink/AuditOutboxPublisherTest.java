@@ -122,6 +122,22 @@ class AuditOutboxPublisherTest {
         assertThat(publisher.claimBatch()).isEmpty();
     }
 
+    @Test
+    void recoversStaleClaimsEvenWhenPendingRowsFillTheBatch() {
+        insert("event-pending-1", "PENDING", 0, null, null);
+        insert("event-pending-2", "PENDING", 0, null, null);
+        insert("event-stale-full", "PROCESSING", 0,
+                Timestamp.from(Instant.now().minus(Duration.ofMinutes(30))), "abandoned");
+        AuditOutboxPublisher publisher = new AuditOutboxPublisher(
+                jdbc, transactionManager, kafka, "audit-topic", 2, 3, Duration.ofMinutes(5));
+
+        var claimed = publisher.claimBatch();
+
+        assertThat(claimed).extracting(AuditOutboxPublisher.Claim::eventId)
+                .contains("event-stale-full")
+                .hasSize(2);
+    }
+
     private AuditOutboxPublisher publisher(int maxAttempts, Duration timeout) {
         return new AuditOutboxPublisher(jdbc, transactionManager, kafka, "audit-topic",
                 5_000, maxAttempts, timeout);
