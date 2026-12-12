@@ -59,6 +59,8 @@ public class DetectionAlertOutboxPublisher {
     private static final long DEFAULT_MAX_DRAIN_DURATION_MS = 2_000L;
     private static final int DEFAULT_CLEANUP_BATCH_SIZE = 1_000;
     private static final int DEFAULT_CLEANUP_MAX_BATCHES = 10;
+    private static final long DEFAULT_BACKLOG_METRICS_INTERVAL_MS = 5_000L;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
 
     private final DetectionAlertOutboxRepository repository;
     private final AlertClient alertClient;
@@ -72,6 +74,10 @@ public class DetectionAlertOutboxPublisher {
     private final long maxDrainDurationNanos;
     private final int cleanupBatchSize;
     private final int cleanupMaxBatches;
+    private final long backlogMetricsIntervalMs;
+    private volatile Instant nextRecoveryAt = Instant.EPOCH;
+    private volatile Instant nextExhaustionAt = Instant.EPOCH;
+    private volatile Instant nextBacklogMetricsAt = Instant.EPOCH;
 
     @Value("${socp.detect.output-mode:primary}")
     private String outputMode = "primary";
@@ -89,7 +95,9 @@ public class DetectionAlertOutboxPublisher {
                                          @Value("${socp.detect.alert-outbox.max-drain-duration-ms:2000}")
                                          long maxDrainDurationMs,
                                          @Value("${socp.detect.alert-outbox.cleanup-batch-size:1000}") int cleanupBatchSize,
-                                         @Value("${socp.detect.alert-outbox.cleanup-max-batches:10}") int cleanupMaxBatches) {
+                                         @Value("${socp.detect.alert-outbox.cleanup-max-batches:10}") int cleanupMaxBatches,
+                                         @Value("${socp.detect.alert-outbox.backlog-metrics-interval-ms:5000}")
+                                         long backlogMetricsIntervalMs) {
         this.repository = repository;
         this.alertClient = alertClient;
         this.alarmProducer = alarmProducer;
@@ -106,6 +114,23 @@ public class DetectionAlertOutboxPublisher {
                 Math.max(10L, Math.min(60_000L, maxDrainDurationMs))).toNanos();
         this.cleanupBatchSize = Math.max(1, Math.min(10_000, cleanupBatchSize));
         this.cleanupMaxBatches = Math.max(1, Math.min(100, cleanupMaxBatches));
+        this.backlogMetricsIntervalMs = Math.max(0L, Math.min(60_000L, backlogMetricsIntervalMs));
+    }
+
+    public DetectionAlertOutboxPublisher(DetectionAlertOutboxRepository repository,
+                                         AlertClient alertClient,
+                                         AlarmKafkaProducer alarmProducer,
+                                         DetectionPerformanceMetrics performanceMetrics,
+                                         int deliveryConcurrency,
+                                         int maxAttempts,
+                                         long retentionMs,
+                                         int maxDrainRounds,
+                                         long maxDrainDurationMs,
+                                         int cleanupBatchSize,
+                                         int cleanupMaxBatches) {
+        this(repository, alertClient, alarmProducer, performanceMetrics, deliveryConcurrency,
+                maxAttempts, retentionMs, maxDrainRounds, maxDrainDurationMs,
+                cleanupBatchSize, cleanupMaxBatches, DEFAULT_BACKLOG_METRICS_INTERVAL_MS);
     }
 
     public DetectionAlertOutboxPublisher(DetectionAlertOutboxRepository repository,
@@ -177,9 +202,11 @@ public class DetectionAlertOutboxPublisher {
         if (!formalOutput() || !activeDrain.compareAndSet(false, true)) return;
         long started = System.nanoTime();
         int rounds = 0;
+        boolean drainSucceeded = false;
         try {
-            recoverStaleClaims();
-            int exhausted = repository.markExhaustedBatch(maxAttempts, Instant.now(), 100);
+            Instant maintenanceAt = Instant.now();
+            recoverStaleIfDue(maintenanceAt);
+            int exhausted = markExhaustedIfDue(maintenanceAt);
             if (exhausted > 0) {
                 log.error("Detection alert outbox rows moved to DEAD after retry limit count={}", exhausted);
                 lifecycle("dead", exhausted);
@@ -189,18 +216,22 @@ public class DetectionAlertOutboxPublisher {
             long overallDeadline = started + maxDrainDurationNanos;
             rounds += publishStage("PENDING", pendingRoundBudget, pendingDeadline);
             rounds += publishStage("DELIVERED", maxDrainRounds - rounds, overallDeadline);
+            drainSucceeded = true;
         } catch (Exception ex) {
             log.warn("Detection alert outbox scan failed; next scan will retry: {}", ex.getMessage());
         } finally {
             activeDrain.set(false);
             if (performanceMetrics != null) {
                 performanceMetrics.outboxDrain("alert_delivery", rounds, System.nanoTime() - started);
-                refreshBacklog();
+                refreshBacklog(Instant.now(), !drainSucceeded);
             }
         }
     }
 
-    private void refreshBacklog() {
+    private void refreshBacklog(Instant now, boolean force) {
+        if (!force && backlogMetricsIntervalMs > 0 && now.isBefore(nextBacklogMetricsAt)) {
+            return;
+        }
         try {
             performanceMetrics.outboxBacklog("alert_delivery",
                     repository.countByStatus("PENDING") + repository.countByStatus("DELIVERED"),
@@ -208,6 +239,9 @@ public class DetectionAlertOutboxPublisher {
                             repository.findOldestCreatedAtByStatus("DELIVERED")),
                     repository.countByStatus("DEAD"),
                     repository.findOldestUpdatedAtByStatus("DEAD"));
+            if (backlogMetricsIntervalMs > 0) {
+                nextBacklogMetricsAt = now.plusMillis(backlogMetricsIntervalMs);
+            }
         } catch (RuntimeException failure) {
             log.warn("Detection alert outbox backlog metrics deferred: {}", failure.getMessage());
         }
@@ -300,9 +334,13 @@ public class DetectionAlertOutboxPublisher {
     }
 
     private void deliverAndPublish(DetectionAlertOutboxEntity event, Instant claimedAt) {
+        Map<String, Object> basePayload;
         ServiceCall call;
         try {
-            String deliveryPayload = payloadWithClaimedAt(event.getPayload(), claimedAt);
+            // Parse the stored payload once and reuse it for the second-stage
+            // Kafka publish instead of decoding the same JSON twice per alert.
+            basePayload = MAPPER.readValue(event.getPayload(), MAP);
+            String deliveryPayload = serializeWithClaimedAt(basePayload, claimedAt);
             call = withTenant(event, () -> alertClient.forwardAlarm(deliveryPayload));
         } catch (Exception ex) {
             if (performanceMetrics != null) performanceMetrics.alertDeliveryFailed(event.getAlertId());
@@ -330,12 +368,18 @@ public class DetectionAlertOutboxPublisher {
         // sourceAlertId idempotency safely absorbs the repeated HTTP request.
         // A failed second stage persists DELIVERED and resumes there without
         // repeating the already successful Alert Web request.
-        publishOriginalAlarm(event);
+        publishOriginalAlarm(event, basePayload);
     }
 
     private void publishOriginalAlarm(DetectionAlertOutboxEntity event) {
+        publishOriginalAlarm(event, null);
+    }
+
+    private void publishOriginalAlarm(DetectionAlertOutboxEntity event, Map<String, Object> parsedPayload) {
         try {
-            Map<String, Object> payload = MAPPER.readValue(event.getPayload(), MAP);
+            Map<String, Object> payload = parsedPayload != null
+                    ? parsedPayload
+                    : MAPPER.readValue(event.getPayload(), MAP);
             // Rejoin the trace recorded when the row was enqueued; this thread
             // has no live span of its own to inherit.
             boolean published = alarmProducer.sendAndAwait(payload, event.getAlertId(),
@@ -360,6 +404,20 @@ public class DetectionAlertOutboxPublisher {
         Instant now = Instant.now();
         int recovered = repository.recoverStaleBatch(now.minus(Duration.ofMinutes(2)), now, maxAttempts, 100);
         if (recovered > 0) lifecycle("recovered", recovered);
+    }
+
+    private void recoverStaleIfDue(Instant now) {
+        if (now.isBefore(nextRecoveryAt)) return;
+        int recovered = repository.recoverStaleBatch(now.minus(Duration.ofMinutes(2)), now, maxAttempts, 100);
+        if (recovered > 0) lifecycle("recovered", recovered);
+        nextRecoveryAt = now.plus(MAINTENANCE_INTERVAL);
+    }
+
+    private int markExhaustedIfDue(Instant now) {
+        if (now.isBefore(nextExhaustionAt)) return 0;
+        int exhausted = repository.markExhaustedBatch(maxAttempts, now, 100);
+        nextExhaustionAt = now.plus(MAINTENANCE_INTERVAL);
+        return exhausted;
     }
 
     void fail(DetectionAlertOutboxEntity event, String reason, String stage) {
@@ -445,13 +503,16 @@ public class DetectionAlertOutboxPublisher {
         deliveryExecutor.shutdownNow();
     }
 
-    private static String payloadWithClaimedAt(String payload, Instant claimedAt) {
+    private static String serializeWithClaimedAt(Map<String, Object> payload, Instant claimedAt) {
+        boolean hadPrevious = payload.containsKey("detectionOutboxClaimedAt");
+        Object previous = payload.put("detectionOutboxClaimedAt", claimedAt.toString());
         try {
-            Map<String, Object> values = MAPPER.readValue(payload, MAP);
-            values.put("detectionOutboxClaimedAt", claimedAt.toString());
-            return MAPPER.writeValueAsString(values);
+            return MAPPER.writeValueAsString(payload);
         } catch (Exception ex) {
             throw new IllegalStateException("unable to add alert delivery timestamp", ex);
+        } finally {
+            if (hadPrevious) payload.put("detectionOutboxClaimedAt", previous);
+            else payload.remove("detectionOutboxClaimedAt");
         }
     }
 }

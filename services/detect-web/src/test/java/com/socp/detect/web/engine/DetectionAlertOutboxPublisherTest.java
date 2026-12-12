@@ -115,7 +115,9 @@ class DetectionAlertOutboxPublisherTest {
         verify(alertClient).forwardAlarm(argThat(payload ->
                 payload.contains("\"id\":\"alert-2\"")
                         && payload.contains("\"detectionOutboxClaimedAt\"")));
-        verify(alarmProducer).sendAndAwait(any(), eq("alert-2"), any());
+        verify(alarmProducer).sendAndAwait(argThat(payload ->
+                "alert-2".equals(payload.get("id"))
+                        && !payload.containsKey("detectionOutboxClaimedAt")), eq("alert-2"), any());
         var order = org.mockito.Mockito.inOrder(alertClient, alarmProducer, repository);
         order.verify(alertClient).forwardAlarm(anyString());
         order.verify(alarmProducer).sendAndAwait(any(), eq("alert-2"), any());
@@ -203,10 +205,22 @@ class DetectionAlertOutboxPublisherTest {
 
     @Test
     void recoveryAndRetryLimitScansUseBoundedBatches() {
-        publisher().publishDue();
+        var metrics = org.mockito.Mockito.mock(com.socp.detect.web.metrics.DetectionPerformanceMetrics.class);
+        var publisher = new DetectionAlertOutboxPublisher(repository, alertClient, alarmProducer, metrics, 1);
+        publishers.add(publisher);
 
-        verify(repository).recoverStaleBatch(any(Instant.class), any(Instant.class), eq(12), eq(100));
-        verify(repository).markExhaustedBatch(eq(12), any(Instant.class), eq(100));
+        publisher.publishDue();
+        publisher.publishDue();
+
+        verify(repository, org.mockito.Mockito.times(1))
+                .recoverStaleBatch(any(Instant.class), any(Instant.class), eq(12), eq(100));
+        verify(repository, org.mockito.Mockito.times(1))
+                .markExhaustedBatch(eq(12), any(Instant.class), eq(100));
+        verify(metrics, org.mockito.Mockito.times(1))
+                .outboxBacklog(eq("alert_delivery"), org.mockito.ArgumentMatchers.anyLong(), any(),
+                        org.mockito.ArgumentMatchers.anyLong(), any());
+        verify(metrics, org.mockito.Mockito.times(2))
+                .outboxDrain(eq("alert_delivery"), eq(0), org.mockito.ArgumentMatchers.anyLong());
         verify(repository, never()).save(any(DetectionAlertOutboxEntity.class));
     }
 

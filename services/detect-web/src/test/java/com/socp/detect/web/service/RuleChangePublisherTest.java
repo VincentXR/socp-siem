@@ -147,4 +147,22 @@ class RuleChangePublisherTest {
         } finally { release.countDown(); }
         first.get(5, java.util.concurrent.TimeUnit.SECONDS);
     }
+
+    @Test
+    void flushThrottlesMaintenanceAndBacklogQueriesAcrossRapidPolls() {
+        RuleChangeOutboxRepository repository = mock(RuleChangeOutboxRepository.class);
+        var metrics = mock(com.socp.detect.web.metrics.DetectionPerformanceMetrics.class);
+        RuleChangePublisher publisher = new RuleChangePublisher(repository, metrics);
+        when(repository.findTop100ByStatusAndNextAttemptAtLessThanEqualOrderByCreatedAtAsc(eq("PENDING"), any()))
+                .thenReturn(List.of());
+
+        for (int i = 0; i < 5; i++) {
+            publisher.flush();
+        }
+
+        verify(repository, org.mockito.Mockito.times(1)).recoverStaleBatch(any(), any(), eq(100));
+        verify(repository, org.mockito.Mockito.times(1)).markExhaustedBatch(eq(12), eq("retry limit reached"), any(), eq(100));
+        verify(repository, org.mockito.Mockito.times(1)).countByStatus("PENDING");
+        verify(repository, org.mockito.Mockito.times(1)).countByStatus("DEAD");
+    }
 }

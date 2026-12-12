@@ -38,6 +38,8 @@ public class RuleChangePublisher {
     private static final long DEFAULT_MAX_DRAIN_DURATION_MS = 2_000L;
     private static final int DEFAULT_CLEANUP_BATCH_SIZE = 1_000;
     private static final int DEFAULT_CLEANUP_MAX_BATCHES = 10;
+    private static final long DEFAULT_BACKLOG_METRICS_INTERVAL_MS = 5_000L;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
 
     private final RuleChangeOutboxRepository repository;
     private final DetectionPerformanceMetrics performanceMetrics;
@@ -72,9 +74,14 @@ public class RuleChangePublisher {
     @Value("${socp.kafka.rule-outbox.cleanup-max-batches:10}")
     private int cleanupMaxBatches = DEFAULT_CLEANUP_MAX_BATCHES;
 
+    @Value("${socp.kafka.rule-outbox.backlog-metrics-interval-ms:5000}")
+    private long backlogMetricsIntervalMs = DEFAULT_BACKLOG_METRICS_INTERVAL_MS;
+
     private volatile KafkaProducer<String, String> producer;
     private final java.util.concurrent.atomic.AtomicBoolean activeDrain = new java.util.concurrent.atomic.AtomicBoolean();
-    private Instant nextRecoveryAt = Instant.EPOCH;
+    private volatile Instant nextRecoveryAt = Instant.EPOCH;
+    private volatile Instant nextExhaustionAt = Instant.EPOCH;
+    private volatile Instant nextBacklogMetricsAt = Instant.EPOCH;
 
     @org.springframework.beans.factory.annotation.Autowired
     public RuleChangePublisher(RuleChangeOutboxRepository repository,
@@ -112,18 +119,19 @@ public class RuleChangePublisher {
         if (!workerRole()) {
             // The API process may append rule-change outbox rows, but only a
             // worker is allowed to drain them to Kafka.
-            refreshBacklog();
+            refreshBacklog(true);
             return;
         }
         if (!enabled) {
-            refreshBacklog();
+            refreshBacklog(true);
             return;
         }
         if (!activeDrain.compareAndSet(false, true)) return;
+        boolean failed = false;
         try {
             Instant now = Instant.now();
             recoverStaleIfDue(now);
-            int exhausted = repository.markExhaustedBatch(effectiveMaxAttempts(), "retry limit reached", now, 100);
+            int exhausted = markExhaustedIfDue(now);
             if (exhausted > 0) {
                 log.error("Rule-change outbox rows moved to DEAD after retry limit count={}", exhausted);
                 lifecycle("dead", exhausted);
@@ -143,21 +151,25 @@ public class RuleChangePublisher {
                 if (pending.size() < 100) break;
             }
         } catch (RuntimeException failure) {
+            failed = true;
             log.warn("Rule-change outbox scan failed; next scan will retry: {}", failure.getMessage());
         } finally {
             activeDrain.set(false);
-            refreshBacklog();
+            refreshBacklog(failed);
         }
     }
 
-    private void refreshBacklog() {
+    private void refreshBacklog(boolean force) {
         if (performanceMetrics == null) return;
+        Instant now = Instant.now();
+        if (!force && now.isBefore(nextBacklogMetricsAt)) return;
         try {
             performanceMetrics.outboxBacklog("rule_change",
                     repository.countByStatus("PENDING"),
                     repository.findOldestCreatedAtByStatus("PENDING"),
                     repository.countByStatus("DEAD"),
                     repository.findOldestUpdatedAtByStatus("DEAD"));
+            nextBacklogMetricsAt = now.plusMillis(Math.max(0L, backlogMetricsIntervalMs));
         } catch (RuntimeException failure) {
             log.warn("Rule-change outbox backlog metrics deferred: {}", failure.getMessage());
         }
@@ -217,7 +229,14 @@ public class RuleChangePublisher {
             log.warn("Recovered stale rule-change outbox rows count={}", recovered);
             lifecycle("recovered", recovered);
         }
-        nextRecoveryAt = now.plusSeconds(30);
+        nextRecoveryAt = now.plus(MAINTENANCE_INTERVAL);
+    }
+
+    private int markExhaustedIfDue(Instant now) {
+        if (now.isBefore(nextExhaustionAt)) return 0;
+        int exhausted = repository.markExhaustedBatch(effectiveMaxAttempts(), "retry limit reached", now, 100);
+        nextExhaustionAt = now.plus(MAINTENANCE_INTERVAL);
+        return exhausted;
     }
 
     @Scheduled(fixedDelayString = "${socp.kafka.rule-outbox.cleanup-interval-ms:3600000}",

@@ -22,7 +22,9 @@ public interface DetectionAlertOutboxRepository extends TenantScopedRepository<D
     List<DetectionAlertOutboxEntity> findTop100ByTenantIdAndStatusOrderByUpdatedAtAsc(
             String tenantId, String status);
 
-    long countByStatus(String status);
+    // alert_id is NOT NULL; count(*) permits a status-index-only count.
+    @Query("select count(*) from DetectionAlertOutboxEntity e where e.status = :status")
+    long countByStatus(@Param("status") String status);
 
     @Query("select min(e.createdAt) from DetectionAlertOutboxEntity e where e.status = :status")
     Instant findOldestCreatedAtByStatus(@Param("status") String status);
@@ -81,11 +83,15 @@ public interface DetectionAlertOutboxRepository extends TenantScopedRepository<D
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
+    // Filter eligible attempts before ordering so generic plans do not scan
+    // every PENDING/DELIVERED row through the age index.
     @Query(value = "update t_detection_alert_outbox set status = 'DEAD', claim_token = null, "
             + "last_error = coalesce(last_error, 'retry limit reached'), updated_at = :now "
-            + "where alert_id in (with candidates as (select alert_id from t_detection_alert_outbox "
-            + "where status in ('PENDING', 'DELIVERED') and attempts >= :maxAttempts "
-            + "order by updated_at, alert_id limit :batchSize for update skip locked) "
+            + "where alert_id in (with candidates as (select queued.alert_id from ("
+            + "select alert_id, updated_at from t_detection_alert_outbox "
+            + "where status in ('PENDING', 'DELIVERED') and attempts >= :maxAttempts offset 0) eligible "
+            + "join t_detection_alert_outbox queued on queued.alert_id = eligible.alert_id "
+            + "order by eligible.updated_at, eligible.alert_id limit :batchSize for update of queued skip locked) "
             + "select alert_id from candidates) "
             + "and status in ('PENDING', 'DELIVERED') and attempts >= :maxAttempts", nativeQuery = true)
     int markExhaustedBatch(@Param("maxAttempts") int maxAttempts, @Param("now") Instant now,

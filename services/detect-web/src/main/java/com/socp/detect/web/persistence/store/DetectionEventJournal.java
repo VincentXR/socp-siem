@@ -253,8 +253,10 @@ public class DetectionEventJournal implements DetectionStateStore {
                 claims.add(DetectionEventClaim.NEW);
             }
         }
-        repository.saveAll(insertions);
-        repository.flush();
+        if (!insertions.isEmpty()) {
+            repository.saveAll(insertions);
+            repository.flush();
+        }
         return List.copyOf(claims);
     }
 

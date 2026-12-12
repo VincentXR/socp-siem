@@ -60,6 +60,28 @@ class DetectionRouteOutboxPublisherTest {
         assertEquals("PUBLISHED", find(current).getStatus());
     }
 
+    @Test
+    void publishDueThrottlesPeriodicRecoveryAcrossBackToBackPolls() {
+        var mockRepo = org.mockito.Mockito.mock(DetectionRouteOutboxRepository.class);
+        org.mockito.Mockito.when(mockRepo.findDueKeyHeads(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(java.util.List.of());
+        var publisher = new DetectionRouteOutboxPublisher(mockRepo, "localhost:9092", true, 5, "7d", 100, 1);
+        try {
+            publisher.publishDue();
+            publisher.publishDue();
+        } finally {
+            publisher.close();
+        }
+        org.mockito.Mockito.verify(mockRepo, org.mockito.Mockito.times(1))
+                .recoverStaleBatch(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.eq(5), org.mockito.ArgumentMatchers.eq(100));
+        org.mockito.Mockito.verify(mockRepo, org.mockito.Mockito.times(1))
+                .markExhaustedBatch(org.mockito.ArgumentMatchers.eq(5), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.eq(100));
+        org.mockito.Mockito.verify(mockRepo, org.mockito.Mockito.times(2))
+                .findDueKeyHeads(org.mockito.ArgumentMatchers.any());
+    }
+
     private DetectionRouteOutboxEntity find(DetectionRouteOutboxEntity row) {
         return repository.findByTenantIdAndDeliveryId(row.getTenantId(), row.getDeliveryId()).orElseThrow();
     }

@@ -28,6 +28,7 @@ public class DetectionRouteOutboxPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(DetectionRouteOutboxPublisher.class);
     private static final int RECOVERY_BATCH_SIZE = 100;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
     private static final long DRAIN_BUDGET_NANOS = Duration.ofSeconds(10).toNanos();
     private static final int MAX_DRAIN_ROUNDS = 64;
     private final DetectionRouteOutboxRepository repository;
@@ -38,6 +39,7 @@ public class DetectionRouteOutboxPublisher {
     private final int cleanupBatchSize;
     private final int cleanupMaxBatches;
     private volatile KafkaProducer<String, String> producer;
+    private volatile Instant nextRecoveryAt = Instant.EPOCH;
 
     public DetectionRouteOutboxPublisher(
             DetectionRouteOutboxRepository repository,
@@ -63,7 +65,7 @@ public class DetectionRouteOutboxPublisher {
     @TenantSystemJob
     public void publishDue() {
         if (!enabled) return;
-        recoverStale();
+        recoverStaleIfDue();
         long started = System.nanoTime();
         java.util.Set<String> attempted = new java.util.HashSet<>();
         for (int round = 0; round < MAX_DRAIN_ROUNDS
@@ -128,6 +130,13 @@ public class DetectionRouteOutboxPublisher {
             log.warn("Route publish failed deliveryId={} attempt={} exhausted={}",
                     row.getDeliveryId(), row.getAttempts(), exhausted);
         }
+    }
+
+    private void recoverStaleIfDue() {
+        Instant now = Instant.now();
+        if (now.isBefore(nextRecoveryAt)) return;
+        recoverStale();
+        nextRecoveryAt = now.plus(MAINTENANCE_INTERVAL);
     }
 
     void recoverStale() {

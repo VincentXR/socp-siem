@@ -19,7 +19,8 @@ public interface RuleChangeOutboxRepository extends TenantScopedRepository<RuleC
     List<RuleChangeOutbox> findTop100ByTenantIdAndStatusOrderByUpdatedAtAsc(
             String tenantId, String status);
 
-    long countByStatus(String status);
+    @Query("select count(*) from RuleChangeOutbox o where o.status = :status")
+    long countByStatus(@Param("status") String status);
 
     @Query("select min(o.createdAt) from RuleChangeOutbox o where o.status = :status")
     Instant findOldestCreatedAtByStatus(@Param("status") String status);
@@ -69,8 +70,15 @@ public interface RuleChangeOutboxRepository extends TenantScopedRepository<RuleC
     @Transactional
     @Query(value = "update t_rule_change_outbox set status = 'DEAD', claim_token = null, claimed_at = null, "
             + "last_error = coalesce(last_error, :reason), updated_at = :now where id in ( "
-            + "with candidates as (select id from t_rule_change_outbox where status = 'PENDING' and attempts >= :maxAttempts "
-            + "order by updated_at, id limit :batchSize for update skip locked) select id from candidates) "
+            + "with candidates as ("
+            + "  select queued.id from ("
+            + "    select id, updated_at from t_rule_change_outbox "
+            + "    where status = 'PENDING' and attempts >= :maxAttempts "
+            + "    order by updated_at, id limit :batchSize offset 0"
+            + "  ) selected "
+            + "  join t_rule_change_outbox queued on queued.id = selected.id "
+            + "  order by selected.updated_at, selected.id for update of queued skip locked"
+            + ") select id from candidates) "
             + "and status = 'PENDING' and attempts >= :maxAttempts", nativeQuery = true)
     int markExhaustedBatch(@Param("maxAttempts") int maxAttempts, @Param("reason") String reason, @Param("now") Instant now, @Param("batchSize") int batchSize);
 
