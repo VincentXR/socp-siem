@@ -139,15 +139,25 @@ class OutboxPublisherTest {
 
     @Test
     void staleClaimsAreRecoveredBeforeTheNextBatch() {
+        var metrics = org.mockito.Mockito.mock(AlertPerformanceMetrics.class);
         given(outboxRepository.findTop100ByStatusAndNextAttemptAtLessThanEqualOrderByCreatedAtAsc(
                 eq("PENDING"), any(Instant.class)))
                 .willReturn(List.of());
         given(outboxRepository.recoverStaleBatch(any(Instant.class), any(Instant.class), eq(100))).willReturn(3);
+        publisher = new OutboxPublisher(outboxRepository, kafkaPublisher, metrics, 1, 12, 60_000L);
 
-        publisher().publish();
+        publisher.publish();
         publisher.publish();
 
-        verify(outboxRepository).recoverStaleBatch(any(Instant.class), any(Instant.class), eq(100));
+        verify(outboxRepository, org.mockito.Mockito.times(1))
+                .recoverStaleBatch(any(Instant.class), any(Instant.class), eq(100));
+        verify(outboxRepository, org.mockito.Mockito.times(1))
+                .markExhaustedBatch(eq(12), eq("retry limit reached"), any(Instant.class), eq(100));
+        verify(metrics, org.mockito.Mockito.times(1))
+                .outboxBacklog(eq("alarm_event"), org.mockito.ArgumentMatchers.anyLong(), any(),
+                        org.mockito.ArgumentMatchers.anyLong(), any());
+        verify(metrics, org.mockito.Mockito.times(2))
+                .outboxDrain(eq("alarm_event"), eq(0), org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test

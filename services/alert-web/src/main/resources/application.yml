@@ -91,6 +91,7 @@ socp:
       retention-ms: ${SOCP_ALERT_OUTBOX_RETENTION_MS:2592000000}
       max-drain-rounds: ${SOCP_ALERT_OUTBOX_MAX_DRAIN_ROUNDS:64}
       max-drain-duration-ms: ${SOCP_ALERT_OUTBOX_MAX_DRAIN_DURATION_MS:2000}
+      backlog-metrics-interval-ms: ${SOCP_ALERT_OUTBOX_BACKLOG_METRICS_MS:5000}
       cleanup-batch-size: ${SOCP_ALERT_OUTBOX_CLEANUP_BATCH_SIZE:1000}
       cleanup-max-batches: ${SOCP_ALERT_OUTBOX_CLEANUP_MAX_BATCHES:10}
       cleanup-interval-ms: ${SOCP_ALERT_OUTBOX_CLEANUP_INTERVAL_MS:3600000}

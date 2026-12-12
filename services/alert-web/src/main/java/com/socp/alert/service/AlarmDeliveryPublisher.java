@@ -44,6 +44,7 @@ public class AlarmDeliveryPublisher {
     private static final long DEFAULT_MAX_DRAIN_DURATION_MS = 2_000L;
     private static final int DEFAULT_CLEANUP_BATCH_SIZE = 1_000;
     private static final int DEFAULT_CLEANUP_MAX_BATCHES = 10;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
 
     private final AlarmDeliveryRepository repository;
     private final CkReporter ckReporter;
@@ -64,6 +65,7 @@ public class AlarmDeliveryPublisher {
     private final int cleanupBatchSize;
     private final int cleanupMaxBatches;
     private volatile Instant nextRecoveryAt = Instant.EPOCH;
+    private volatile Instant nextExhaustionAt = Instant.EPOCH;
 
     @Autowired
     public AlarmDeliveryPublisher(AlarmDeliveryRepository repository, CkReporter ckReporter,
@@ -170,7 +172,7 @@ public class AlarmDeliveryPublisher {
         try {
             Instant now = Instant.now();
             recoverStaleIfDue(now);
-            int exhausted = repository.markExhaustedBatch(maxAttempts, "retry limit reached", now, 100);
+            int exhausted = markExhaustedIfDue(now);
             if (exhausted > 0) {
                 log.error("Alarm deliveries moved to DEAD after retry limit count={}", exhausted);
                 lifecycle("dead", exhausted);
@@ -221,37 +223,47 @@ public class AlarmDeliveryPublisher {
             log.warn("Recovered stale alarm deliveries count={}", recovered);
             lifecycle("recovered", recovered);
         }
-        nextRecoveryAt = now.plus(Duration.ofSeconds(30));
+        nextRecoveryAt = now.plus(MAINTENANCE_INTERVAL);
     }
 
+    private int markExhaustedIfDue(Instant now) {
+        if (now.isBefore(nextExhaustionAt)) return 0;
+        int exhausted = repository.markExhaustedBatch(maxAttempts, "retry limit reached", now, 100);
+        nextExhaustionAt = now.plus(MAINTENANCE_INTERVAL);
+        return exhausted;
+    }
+
+    private static final int CLICKHOUSE_BATCH_SIZE = 32;
+
     private void deliverCohorts(List<AlarmDelivery> pending, long deadline) {
+        var clickhouseByTenant = new java.util.LinkedHashMap<String, java.util.List<AlarmDelivery>>();
+        var other = new java.util.ArrayList<AlarmDelivery>(pending.size());
+        for (AlarmDelivery row : pending) {
+            if (AlarmDeliveryDestination.CLICKHOUSE.name().equals(row.getDestination())) {
+                clickhouseByTenant.computeIfAbsent(row.getTenantId(), ignored -> new java.util.ArrayList<>()).add(row);
+            } else {
+                other.add(row);
+            }
+        }
         var completions = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Void>>();
         try {
-            for (int start = 0; start < pending.size();) {
-                String tenant = pending.get(start).getTenantId();
-                int end = start + 1;
-                while (end < pending.size() && end - start < cohortSize
-                        && tenant.equals(pending.get(end).getTenantId())) end++;
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return;
-                try {
-                    if (!cohortPermits.tryAcquire(remaining, java.util.concurrent.TimeUnit.NANOSECONDS)) return;
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    return;
+            for (var entry : clickhouseByTenant.entrySet()) {
+                String tenant = entry.getKey();
+                List<AlarmDelivery> rows = entry.getValue();
+                for (int start = 0; start < rows.size(); start += CLICKHOUSE_BATCH_SIZE) {
+                    int end = Math.min(rows.size(), start + CLICKHOUSE_BATCH_SIZE);
+                    if (!submitCohort(completions, tenant, List.copyOf(rows.subList(start, end)), deadline, true)) {
+                        return;
+                    }
                 }
-                var cohort = List.copyOf(pending.subList(start, end));
-                try {
-                    completions.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
-                        try (var ignored = TenantContext.open(tenant)) {
-                            executor.deliverClaimedBatch(cohort, deadline,
-                                    candidates -> batchService.claim(candidates, maxAttempts), this::dispatchClaimed,
-                                    this::acknowledgeCohort);
-                        } finally { cohortPermits.release(); }
-                    }, cohortExecutor));
-                } catch (RuntimeException rejected) {
-                    cohortPermits.release();
-                    throw rejected;
+            }
+            for (int start = 0; start < other.size();) {
+                String tenant = other.get(start).getTenantId();
+                int end = start + 1;
+                while (end < other.size() && end - start < cohortSize
+                        && tenant.equals(other.get(end).getTenantId())) end++;
+                if (!submitCohort(completions, tenant, List.copyOf(other.subList(start, end)), deadline, false)) {
+                    return;
                 }
                 start = end;
             }
@@ -259,6 +271,69 @@ public class AlarmDeliveryPublisher {
             java.util.concurrent.CompletableFuture.allOf(
                     completions.toArray(java.util.concurrent.CompletableFuture[]::new)).join();
         }
+    }
+
+    private boolean submitCohort(List<java.util.concurrent.CompletableFuture<Void>> completions,
+                                 String tenant, List<AlarmDelivery> cohort, long deadline, boolean clickhouseBatch) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) return false;
+        try {
+            if (!cohortPermits.tryAcquire(remaining, java.util.concurrent.TimeUnit.NANOSECONDS)) return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        try {
+            completions.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try (var ignored = TenantContext.open(tenant)) {
+                    if (clickhouseBatch && cohort.size() > 1) {
+                        executor.deliverClaimedSingleCallBatch(cohort, deadline,
+                                candidates -> batchService.claim(candidates, maxAttempts),
+                                this::dispatchClickHouseCohort, this::acknowledgeCohort);
+                    } else {
+                        executor.deliverClaimedBatch(cohort, deadline,
+                                candidates -> batchService.claim(candidates, maxAttempts),
+                                this::dispatchClaimed, this::acknowledgeCohort);
+                    }
+                } finally { cohortPermits.release(); }
+            }, cohortExecutor));
+            return true;
+        } catch (RuntimeException rejected) {
+            cohortPermits.release();
+            throw rejected;
+        }
+    }
+
+    private List<AlarmDeliveryBatchService.Outcome> dispatchClickHouseCohort(
+            List<AlarmDeliveryBatchService.Claim> claimed) {
+        if (claimed.size() == 1) return List.of(dispatchClaimed(claimed.getFirst()));
+        var outcomes = new java.util.ArrayList<AlarmDeliveryBatchService.Outcome>(claimed.size());
+        var validClaims = new java.util.ArrayList<AlarmDeliveryBatchService.Claim>(claimed.size());
+        var validAlarms = new java.util.ArrayList<Alarm>(claimed.size());
+        for (var claim : claimed) {
+            try {
+                Map<String, Object> payload = AlarmPayloadCodec.read(claim.delivery().getPayload());
+                validAlarms.add(AlarmPayloadCodec.toAlarm(payload));
+                validClaims.add(claim);
+            } catch (Exception failure) {
+                outcomes.add(new AlarmDeliveryBatchService.Outcome(claim, false, false,
+                        "invalid ClickHouse payload: " + failure.getMessage()));
+            }
+        }
+        if (validAlarms.isEmpty()) return outcomes;
+        boolean delivered;
+        String error = null;
+        try {
+            delivered = ckReporter.reportAlarmsAndAwait(validAlarms);
+            if (!delivered) error = "ClickHouse rejected alarm";
+        } catch (RuntimeException failure) {
+            delivered = false;
+            error = failure.getClass().getSimpleName() + ": " + failure.getMessage();
+        }
+        for (var claim : validClaims) {
+            outcomes.add(new AlarmDeliveryBatchService.Outcome(claim, delivered, !delivered, error));
+        }
+        return outcomes;
     }
 
     private void acknowledgeCohort(List<AlarmDeliveryBatchService.Outcome> outcomes) {

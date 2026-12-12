@@ -84,6 +84,10 @@ class AlarmDeliveryPublisherTest {
         publisher = new AlarmDeliveryPublisher(repository, ckReporter, notifyClient, incidentClient, soarClient,
                 metrics, 1, 12, 86_400_000L);
         for (int i = 0; i < 20; i++) publisher.publish();
+        verify(repository, org.mockito.Mockito.times(1))
+                .recoverStaleBatch(any(Instant.class), any(Instant.class), eq(100));
+        verify(repository, org.mockito.Mockito.times(1))
+                .markExhaustedBatch(eq(12), eq("retry limit reached"), any(Instant.class), eq(100));
         verify(repository, never()).countByStatus(anyString());
         verify(repository, never()).findOldestCreatedAtByStatus(anyString());
         verify(repository, never()).findOldestUpdatedAtByStatus(anyString());
@@ -493,6 +497,47 @@ class AlarmDeliveryPublisherTest {
             assertFalse(drain.isDone());
         } finally { release.countDown(); }
         drain.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void clickHouseCohortBatchesValidRowsAndIsolatesMalformedPayload() {
+        var batchService = new AlarmDeliveryBatchService(repository);
+        var properties = new com.socp.alert.config.AlertDeliveryProperties();
+        properties.setConcurrency(4);
+        var first = delivery(AlarmDeliveryDestination.CLICKHOUSE);
+        first.setId("ck-1");
+        first.setAlarmId("AL-1");
+        first.setPayload("{\"id\":\"AL-1\",\"tenantId\":\"tenant-b\"}");
+        var second = delivery(AlarmDeliveryDestination.CLICKHOUSE);
+        second.setId("ck-2");
+        second.setAlarmId("AL-2");
+        second.setPayload("{\"id\":\"AL-2\",\"tenantId\":\"tenant-b\"}");
+        var bad = delivery(AlarmDeliveryDestination.CLICKHOUSE);
+        bad.setId("ck-bad");
+        bad.setAlarmId("AL-BAD");
+        bad.setPayload("not-json");
+        given(repository.findDueBatch(eq("PENDING"), any(Instant.class))).willReturn(List.of(first, bad, second));
+        given(repository.claimForTenant(anyString(), anyString(), any(Instant.class), anyInt(), anyInt(), anyString()))
+                .willReturn(1);
+        given(repository.markDeliveredForTenant(anyString(), anyString(), any(Instant.class), anyString()))
+                .willReturn(1);
+        given(repository.markDeadForTenant(anyString(), anyString(), anyString(), any(Instant.class), anyString()))
+                .willReturn(1);
+        given(ckReporter.reportAlarmsAndAwait(org.mockito.ArgumentMatchers.anyList())).willAnswer(call -> {
+            List<Alarm> alarms = call.getArgument(0);
+            assertEquals(2, alarms.size());
+            return true;
+        });
+        publisher = new AlarmDeliveryPublisher(repository, ckReporter, notifyClient, incidentClient, soarClient,
+                null, properties, batchService);
+
+        publisher.publish();
+
+        verify(ckReporter, org.mockito.Mockito.times(1)).reportAlarmsAndAwait(org.mockito.ArgumentMatchers.anyList());
+        verify(ckReporter, never()).reportAlarmAndAwait(any());
+        verify(repository).markDeliveredForTenant(eq("tenant-b"), eq("ck-1"), any(Instant.class), anyString());
+        verify(repository).markDeliveredForTenant(eq("tenant-b"), eq("ck-2"), any(Instant.class), anyString());
+        verify(repository).markDeadForTenant(eq("tenant-b"), eq("ck-bad"), anyString(), any(Instant.class), anyString());
     }
 
     private static AlarmDelivery delivery(AlarmDeliveryDestination destination) {

@@ -23,7 +23,9 @@ public interface OutboxRepository extends TenantScopedRepository<OutboxEvent, St
 
     List<OutboxEvent> findTop100ByTenantIdAndStatusOrderByUpdatedAtAsc(String tenantId, String status);
 
-    long countByStatus(String status);
+    // ID is NOT NULL; count(*) permits a status-index-only count.
+    @Query("select count(*) from OutboxEvent e where e.status = :status")
+    long countByStatus(@Param("status") String status);
 
     @Query("select min(e.createdAt) from OutboxEvent e where e.status = :status")
     Instant findOldestCreatedAtByStatus(@Param("status") String status);
@@ -71,10 +73,15 @@ public interface OutboxRepository extends TenantScopedRepository<OutboxEvent, St
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
+    // Filter eligible attempts before ordering so generic plans do not scan
+    // every PENDING row through the age index.
     @Query(value = "update outbox_event set status = 'DEAD', claim_token = null, "
             + "last_error = coalesce(last_error, :reason), updated_at = :now where id in ( "
-            + "with candidates as (select id from outbox_event where status = 'PENDING' and attempts >= :maxAttempts "
-            + "order by updated_at, id limit :batchSize for update skip locked) select id from candidates) "
+            + "with candidates as (select queued.id from (select id, updated_at from outbox_event "
+            + "where status = 'PENDING' and attempts >= :maxAttempts offset 0) eligible "
+            + "join outbox_event queued on queued.id = eligible.id "
+            + "order by eligible.updated_at, eligible.id limit :batchSize for update of queued skip locked) "
+            + "select id from candidates) "
             + "and status = 'PENDING' and attempts >= :maxAttempts", nativeQuery = true)
     int markExhaustedBatch(@Param("maxAttempts") int maxAttempts, @Param("reason") String reason, @Param("now") Instant now, @Param("batchSize") int batchSize);
 
