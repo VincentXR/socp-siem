@@ -180,6 +180,10 @@ public class SearchStore {
     // ---- 互转 ----
 
     public static SearchEventEntity toEntity(SearchEvent e) {
+        return toEntity(e, null);
+    }
+
+    public static SearchEventEntity toEntity(SearchEvent e, String precomputedFingerprint) {
         String tenant = TenantContext.require();
         String declaredTenant = declaredTenant(e);
         if (declaredTenant != null && !declaredTenant.isBlank() && !tenant.equals(declaredTenant)) {
@@ -187,7 +191,9 @@ public class SearchStore {
         }
         SearchEventEntity en = new SearchEventEntity();
         en.setEventId(e.eventId());
-        en.setPayloadFingerprint(com.socp.search.config.service.IngestionEventIdentity.fingerprint(e));
+        en.setPayloadFingerprint(precomputedFingerprint != null
+                ? precomputedFingerprint
+                : com.socp.search.config.service.IngestionEventIdentity.fingerprint(e));
         en.setTimestamp(e.timestamp());
         en.setSource(e.source());
         en.setHost(e.host());
@@ -209,6 +215,9 @@ public class SearchStore {
     }
 
     private static String writeJson(Object o) {
+        if (o == null || (o instanceof Map<?, ?> map && map.isEmpty())) {
+            return "{}";
+        }
         try {
             return MAPPER.writeValueAsString(o);
         } catch (Exception ex) {

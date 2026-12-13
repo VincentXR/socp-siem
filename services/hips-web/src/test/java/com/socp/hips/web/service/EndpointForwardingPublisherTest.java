@@ -31,7 +31,10 @@ class EndpointForwardingPublisherTest {
         publisher.drain();
         verify(store, times(5)).claim(isNull(), isNull(), any());
         verify(http, times(5)).post(any(), anyString(), anyString(), anyString(), anyInt(), anyMap());
-        verify(store).prune(any());
+        verify(store, times(1)).prune(any());
+        // Consecutive 1s background polls do not re-run 14-day retention prune.
+        publisher.drain();
+        verify(store, times(1)).prune(any());
         clearInvocations(store, http);
         new EndpointForwardingPublisher(store, http, new ObjectMapper(), false).drain();
         verifyNoInteractions(store, http);

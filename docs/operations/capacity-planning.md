@@ -25,8 +25,9 @@ Two rules govern any number you publish from this table:
 | Search parse configuration | 512 effective rules/tenant, 32 global rules, 64 KiB serialized rule, 100 rule IDs/source; 2,048 compiled source/binding cache entries/process | `ParseRuleStore`, `LogSourceRequest`, `ParsePipelineResolver` | Measure rule-read/compile latency and heap on the actual rule mix. Cache count is bounded but compiled-rule byte weight and historical over-limit catalogues are not covered by these limits |
 | Search output targets | 128 tenant-owned targets/tenant; request URI 2,048 characters and token 4,096 characters | `SinkTargetStore`, `SinkTargetRequest` | New writes are capped; historical over-limit catalogues can still make full-list reads expensive |
 | Detection watchlists | 500 owned names per tenant; 10,000 members/list; 256 characters/member. Rule cache defaults to 10,000 entries and 64 MiB estimated weight, with 1s refresh; oversized entries bypass cache | `WatchlistLimits`; `socp.detect.watchlists.cache-max-entries`, `cache-max-weight`, `refresh-ms` | Measure cache churn and DB read latency with the target list distribution; limits do not establish a supported EPS. Mutation quotas use database namespace locks across replicas |
-| Outbox drain batch | Ingestion admits 1–4 cohorts (default 4), 32 keys/200 rows per cohort and 16 rows/key, with configured producer submission concurrency (1–32); Alert event/delivery acquire capacity before claim (1–32). One local drain runs per publisher; rule-change delivery is sequential. These four contexts recover at most 100 stale rows per 30-second pass and exhaust at most 100 pending rows per scan; admitted I/O can outlast the admission deadline | [ADR 005](../adr/005-outbox-lifecycle.md); [ordered ingestion](../ingestion-parsing.md#ordered-outbox-batches) | `socp_*_outbox_oldest_pending_age_seconds` — pending age tracks whether drain rate keeps up with commits; a large stale backlog requires multiple recovery passes |
-| OpenSearch indexing | daily template with deployment-owned shard/replica counts, batch write | `socp.opensearch.index-shards` (1–1,024, default 1), `index-replicas` (0–32; development default 0, production default/minimum 1) | Provision enough data nodes for every replica and verify actual allocation; configuration alone is not HA evidence. `socp_opensearch_indexer_records_total{stage=...}` counts attempts, so retries/tails prevent treating equality as a unique-event oracle |
+| Outbox drain batch | Ingestion admits 1–4 cohorts (default 4), 32 keys/200 rows per cohort and 16 rows/key, with configured producer submission concurrency (1–32); Alert event/delivery acquire capacity before claim (1–32), and ClickHouse alarm deliveries batch up to 32 rows per tenant into one HTTP/1.1 `JSONEachRow` insert. One local drain runs per publisher; rule-change delivery is sequential. These four contexts recover at most 100 stale rows per 30-second pass and exhaust at most 100 pending rows per 30-second pass; admitted I/O can outlast the admission deadline | [ADR 005](../adr/005-outbox-lifecycle.md); [ordered ingestion](../ingestion-parsing.md#ordered-outbox-batches) | `socp_*_outbox_oldest_pending_age_seconds` — pending age tracks whether drain rate keeps up with commits; a large stale backlog requires multiple recovery passes |
+| OpenSearch indexing | daily template with deployment-owned shard/replica counts, concurrent per-partition bulk write (`SOCP_OS_INDEXER_CONCURRENCY`, 1–64, default 6; `SOCP_OS_INDEXER_MAX_POLL_RECORDS`, 1–10,000, default 1,000) | `socp.opensearch.index-shards` (1–1,024, default 1), `index-replicas` (0–32; development default 0, production default/minimum 1), `OpenSearchIndexerProperties` | Provision enough data nodes for every replica and verify actual allocation; configuration alone is not HA evidence. `socp_opensearch_indexer_records_total{stage=...}` counts attempts, so retries/tails prevent treating equality as a unique-event oracle |
+| Ingest backpressure | bounded admission on sampled active PENDING outbox backlog (`SOCP_INGEST_BACKPRESSURE_PENDING_LIMIT`, default 100,000; `0` disables) sampled every `SOCP_INGEST_BACKPRESSURE_SAMPLE_MS` (default 5,000 ms) | `IngestionBackpressure`, `IngestRuntimeProperties.Backpressure` | `socp_ingest_backpressure_pending`, `socp_ingest_backpressure_rejected_total`; rejects new ingress with HTTP 503 while at/above the bound without dropping committed events (sample failures fail open) |
 | Retention delete | bounded rounds, hourly | search retention worker | `socp_search_event_retention_lag_seconds`, `socp.search.event.retention.delete.rate.rows_per_second` |
 | HIPS history retention | default 1,000 rows per transaction, at most 10 batches per pass; 10-second budget for starting batches | `socp.hips.history-retention.*`; [history retention](endpoint-forwarding.md#history-retention) | `socp.hips.history.retention.lag.seconds`, last-success time, duration and last-deleted gauges; every receipt reference protects history, and no fixed disk-size guarantee follows from the batch budget |
 
@@ -47,10 +48,19 @@ python3 build/verify-load-soak.py --allow-local-fixture \
 ```
 
 `capacity` is separate from the original 1–100 EPS pressure profile. It allows
-1–5 increasing stages, 1–3,000 canonical EPS, 60–120 seconds per stage, and at
-most 500,000 unique events including warmup. Requests carry at most 200 events,
+1–5 increasing stages, 1–12,000 canonical EPS, 60–120 seconds per stage, and at
+most 2,000,000 unique events including warmup, with benign hosts distributed across
+`SOCP_LOAD_BENIGN_HOSTS` (default 4,096) routing keys. Requests carry at most 200 events,
 with four sending workers, eight outstanding requests, and duplicate replay.
-Threshold entities use reserved, non-overlapping blocks in 198.18.0.0/15.
+On macOS hosts without `/proc` or cgroups, resource monitoring falls back to
+`vm_stat` and `ps` counters (`memorySource: darwin-vmstat`) for the host. The
+Docker VM running the middleware is guarded separately at 87.5% of its own
+memory cap (`dockerVm`), and its kernel OOM-kill counter feeds the OOM guard;
+the run fails closed if no running container exposes the VM's `/proc`.
+Threshold entities use reserved, non-overlapping blocks in 198.18.0.0/15, each
+sized to the mode's full event budget plus batch-rounding headroom (20,480
+addresses for capacity runs, so a report directory holds six capacity
+reservations).
 Keep the report directory across repeated runs to reserve earlier blocks.
 The declared backlog guard is `max(1000, targetEPS * 5)` records; the end-of-stage
 drain limit remains 15 seconds. A failed stage stops escalation. Exact identity
@@ -162,7 +172,13 @@ deliveries. Exhaustion filters by attempt count before ordering and locking its
 bounded candidates, preserving `updated_at, id` order and `SKIP LOCKED`. Status counts
 use `count(*)` so non-null IDs do not force historical payload reads.
 These migrations preserve receipts, per-key ingestion ordering, claim tokens and
-retries. Alert V29 makes delivery-queue vacuum eligible after 10,000 dead versions,
+retries. Ingestion, Detection alert/route, and Alert event/delivery publishers
+throttle stale-claim recovery and attempt-exhaustion sweeps to at most once per
+30 seconds per publisher (matching V21's active-index predicate on ingestion);
+backlog gauge aggregation is throttled by `SOCP_INGEST_OUTBOX_BACKLOG_METRICS_MS`,
+`SOCP_DETECT_ALERT_OUTBOX_BACKLOG_METRICS_MS`, and
+`SOCP_ALERT_OUTBOX_BACKLOG_METRICS_MS` (each default 5,000 ms) so high-frequency
+async triggers do not repeat aggregate scans. Alert V29 makes delivery-queue vacuum eligible after 10,000 dead versions,
 with zero vacuum scale factor, table cost limit 1,000 and index cleanup enabled.
 It preserves the instance analyze policy. Check worker scheduling and completed
 vacuum times; eligibility does not guarantee immediate cleanup.
@@ -219,6 +235,20 @@ The query predicate avoids stale zero-frequency status estimates choosing a
 terminal-history index. It is neither an approximate counter nor the independent
 durable-completion oracle used by capacity acceptance. MVCC dead versions still
 require vacuum; record heap fetches and buffer reads when diagnosing slow counts.
+
+Canonical-event publishes share one Kafka producer. `SOCP_KAFKA_LINGER_MS`
+(0–5,000 ms, default 0) and `SOCP_KAFKA_BATCH_SIZE_BYTES` (default 65,536) are
+deployment knobs for coalescing sends into fewer broker requests; each record
+still waits for its own `acks=all` acknowledgement before its outbox row settles.
+`delivery.timeout.ms` and the local receipt timeout are derived from 30 seconds
+plus linger to satisfy Kafka's invariant when linger is non-zero. Independently,
+`SOCP_INGEST_BACKPRESSURE_PENDING_LIMIT` (default 100,000; `0` disables) guards
+API ingress against unbounded outbox growth by sampling the active PENDING count
+every `SOCP_INGEST_BACKPRESSURE_SAMPLE_MS` (default 5,000 ms) under system RLS
+scope; a failed sample fails open so metrics trouble does not cause an ingest
+outage. These are tuning and protection knobs, not capacity evidence: measure any
+change on the target cluster with the same workload before publishing a
+throughput figure.
 
 Run these against Prometheus during the load window you want to characterise; they
 are the same series the [alert thresholds](../observability-stage-metrics.md) use, so

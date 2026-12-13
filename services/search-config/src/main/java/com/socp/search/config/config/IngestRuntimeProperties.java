@@ -10,12 +10,22 @@ public class IngestRuntimeProperties {
     private final Monitor monitor = new Monitor();
     private final Outbox outbox = new Outbox();
     private final Quarantine quarantine = new Quarantine();
+    private final Backpressure backpressure = new Backpressure();
 
     public boolean isForwardHttp() { return forwardHttp; }
     public void setForwardHttp(boolean forwardHttp) { this.forwardHttp = forwardHttp; }
     public Monitor getMonitor() { return monitor; }
     public Outbox getOutbox() { return outbox; }
     public Quarantine getQuarantine() { return quarantine; }
+    public Backpressure getBackpressure() { return backpressure; }
+
+    public static class Backpressure {
+        /** 0 disables admission control; the default is a wide safety net. */
+        private long pendingLimit = 100_000L;
+
+        public long getPendingLimit() { return pendingLimit; }
+        public void setPendingLimit(long pendingLimit) { this.pendingLimit = pendingLimit; }
+    }
 
     public static class Monitor {
         private long idleTtlMs = 86_400_000L;
@@ -36,6 +46,7 @@ public class IngestRuntimeProperties {
         private int cleanupMaxBatches = 10;
         private int maxDrainRounds = 256;
         private long maxDrainDurationMs = 2_000L;
+        private long backlogMetricsIntervalMs = 5_000L;
 
         public int getDeliveryConcurrency() { return deliveryConcurrency; }
         public void setDeliveryConcurrency(int deliveryConcurrency) { this.deliveryConcurrency = deliveryConcurrency; }
@@ -53,6 +64,10 @@ public class IngestRuntimeProperties {
         public void setMaxDrainRounds(int maxDrainRounds) { this.maxDrainRounds = maxDrainRounds; }
         public long getMaxDrainDurationMs() { return maxDrainDurationMs; }
         public void setMaxDrainDurationMs(long maxDrainDurationMs) { this.maxDrainDurationMs = maxDrainDurationMs; }
+        public long getBacklogMetricsIntervalMs() { return backlogMetricsIntervalMs; }
+        public void setBacklogMetricsIntervalMs(long backlogMetricsIntervalMs) {
+            this.backlogMetricsIntervalMs = backlogMetricsIntervalMs;
+        }
     }
 
     public static class Quarantine {

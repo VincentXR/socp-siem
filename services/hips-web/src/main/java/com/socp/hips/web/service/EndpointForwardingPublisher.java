@@ -13,16 +13,19 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Value;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 
 @Service
 @EnableScheduling
 public class EndpointForwardingPublisher {
+    private static final Duration PRUNE_INTERVAL = Duration.ofMinutes(5);
     private final EndpointForwardingStore store;
     private final SocpHttpClient http;
     private final ObjectMapper objectMapper;
     private final boolean enabled;
+    private volatile Instant nextPruneAt = Instant.EPOCH;
 
     public EndpointForwardingPublisher(EndpointForwardingStore store, SocpHttpClient http,
             ObjectMapper objectMapper, @Value("${socp.hips.forwarding.enabled:true}") boolean enabled) {
@@ -39,7 +42,11 @@ public class EndpointForwardingPublisher {
                 if (claim.isEmpty()) break;
                 deliver(claim.get());
             }
-            store.prune(Instant.now().minusSeconds(14 * 86400L));
+            Instant now = Instant.now();
+            if (!now.isBefore(nextPruneAt)) {
+                store.prune(now.minusSeconds(14 * 86400L));
+                nextPruneAt = now.plus(PRUNE_INTERVAL);
+            }
         }
     }
 

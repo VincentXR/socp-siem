@@ -95,6 +95,49 @@ class AuditOutboxPublisherTest {
         assertThat(value("last_error")).isEqualTo("java.lang.IllegalArgumentException");
     }
 
+    @Test
+    void pipelinesMultiplePendingRowsAndThrottlesStaleClaimScans() {
+        insert("event-a", "PENDING", 0, null, null);
+        insert("event-b", "PENDING", 0, null, null);
+        CompletableFuture<SendResult<String, String>> first = new CompletableFuture<>();
+        CompletableFuture<SendResult<String, String>> second = new CompletableFuture<>();
+        when(kafka.send("audit-topic", "event-a", "{\"event\":1}")).thenReturn(first);
+        when(kafka.send("audit-topic", "event-b", "{\"event\":1}")).thenAnswer(invocation -> {
+            // Both sends are submitted before either future is awaited.
+            first.complete(sendResult());
+            second.complete(sendResult());
+            return second;
+        });
+        AuditOutboxPublisher publisher = publisher(3, Duration.ofMinutes(5));
+
+        publisher.publishPending();
+
+        Integer published = jdbc.queryForObject(
+                "SELECT count(*) FROM t_audit_outbox WHERE status='PUBLISHED'", Integer.class);
+        assertThat(published).isEqualTo(2);
+
+        // Stale recovery cooldown prevents scanning PROCESSING on every 1s poll.
+        insert("event-stale-later", "PROCESSING", 0,
+                Timestamp.from(Instant.now().minus(Duration.ofMinutes(30))), "abandoned");
+        assertThat(publisher.claimBatch()).isEmpty();
+    }
+
+    @Test
+    void recoversStaleClaimsEvenWhenPendingRowsFillTheBatch() {
+        insert("event-pending-1", "PENDING", 0, null, null);
+        insert("event-pending-2", "PENDING", 0, null, null);
+        insert("event-stale-full", "PROCESSING", 0,
+                Timestamp.from(Instant.now().minus(Duration.ofMinutes(30))), "abandoned");
+        AuditOutboxPublisher publisher = new AuditOutboxPublisher(
+                jdbc, transactionManager, kafka, "audit-topic", 2, 3, Duration.ofMinutes(5));
+
+        var claimed = publisher.claimBatch();
+
+        assertThat(claimed).extracting(AuditOutboxPublisher.Claim::eventId)
+                .contains("event-stale-full")
+                .hasSize(2);
+    }
+
     private AuditOutboxPublisher publisher(int maxAttempts, Duration timeout) {
         return new AuditOutboxPublisher(jdbc, transactionManager, kafka, "audit-topic",
                 5_000, maxAttempts, timeout);

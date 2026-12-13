@@ -69,11 +69,14 @@ public class KafkaEventProducer {
                     props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
                     props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
                     props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
-                    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 30_000);
-                    // Kafka 4 defaults linger to 5ms; retain the prior immediate-send
-                    // policy and delivery >= request + linger within the 30s budget.
+                    int lingerMs = properties.getLingerMs();
+                    // Kafka 4 defaults linger to 5ms; keep 0 by default while
+                    // allowing deployments to opt into bounded accumulation.
+                    // Kafka requires delivery.timeout.ms >= request.timeout.ms + linger.ms.
                     props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 30_000);
-                    props.put(ProducerConfig.LINGER_MS_CONFIG, 0);
+                    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 30_000 + lingerMs);
+                    props.put(ProducerConfig.LINGER_MS_CONFIG, lingerMs);
+                    props.put(ProducerConfig.BATCH_SIZE_CONFIG, properties.getBatchSizeBytes());
                     // 探测（partitionsFor）与发送的阻塞上限：broker 不可达时快速失败而非卡 60s
                     props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 3_000);
                     producer = new KafkaProducer<>(props);
@@ -139,7 +142,7 @@ public class KafkaEventProducer {
         return receipt;
     }
 
-    long acknowledgementTimeoutMillis() { return 30_000; }
+    long acknowledgementTimeoutMillis() { return 30_000L + properties.getLingerMs(); }
 
     private void recordDuration(boolean submission, boolean success, long started) {
         TransportTimers current = timers;

@@ -249,6 +249,7 @@ services:
     volumes:
       - ck-data:/var/lib/clickhouse
       - ./init-sql/clickhouse:/docker-entrypoint-initdb.d:ro
+      - ./clickhouse-config.d/memory-budget.xml:/etc/clickhouse-server/config.d/memory-budget.xml:ro
     networks: [socp]
     deploy:
       resources:

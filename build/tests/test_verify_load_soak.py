@@ -81,8 +81,10 @@ class LoadSoakTest(unittest.TestCase):
     def test_capacity_plan_requires_separate_mode_and_bounds_rate_volume_and_time(self):
         args = SimpleNamespace(mode="capacity", seconds=120, stages="250,500,1000,2000")
         self.assertEqual(PROBE.load_plan(args)[-1], ("capacity-2000", 2000, 120))
-        for seconds, stages in [(121, "250"), (120, "250,500,1000,2000,3000"),
-                                (60, "3001"), (60, "2000,500"), (60, "0")]:
+        args = SimpleNamespace(mode="capacity", seconds=60, stages="2000,4000,8000,10000")
+        self.assertEqual(PROBE.load_plan(args)[-1], ("capacity-10000", 10000, 60))
+        for seconds, stages in [(121, "250"), (120, "4000,8000,12000"),
+                                (60, "12001"), (60, "2000,500"), (60, "0")]:
             with self.subTest(seconds=seconds, stages=stages), self.assertRaises(ValueError):
                 PROBE.load_plan(SimpleNamespace(mode="capacity", seconds=seconds, stages=stages))
         self.assertEqual(PROBE.lag_limit("capacity-2000"), 10000)
@@ -121,6 +123,81 @@ class LoadSoakTest(unittest.TestCase):
             self.assertEqual(counters, {"42": {
                 "name": "java (worker)", "startTicks": 12345, "cpuSeconds": 1.5}})
 
+    def test_darwin_memory_fallback_keeps_the_working_set_guard(self):
+        vm_stat = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                               1000.\n"
+            "Pages active:                             2000.\n"
+            "Pages inactive:                           3000.\n"
+            "Pages speculative:                         400.\n"
+            "Pages wired down:                         5000.\n"
+            "Pages purgeable:                           100.\n"
+        )
+
+        # The Docker VM is capped at 8 GiB on a 16 GiB host; the first container
+        # lacks cat, so the probe falls through to the next running one.
+        vm_proc = (
+            "MemTotal:        8388608 kB\n"
+            "MemAvailable:     524288 kB\n"
+            "nr_free_pages 1000\n"
+            "oom_kill 2\n"
+        )
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "sysctl":
+                return SimpleNamespace(stdout="17179869184\n")
+            if cmd[:2] == ["docker", "ps"]:
+                return SimpleNamespace(returncode=0, stdout="distroless\npostgres\n")
+            if cmd[:3] == ["docker", "exec", "distroless"]:
+                return SimpleNamespace(returncode=126, stdout="")
+            if cmd[:3] == ["docker", "exec", "postgres"]:
+                return SimpleNamespace(returncode=0, stdout=vm_proc)
+            return SimpleNamespace(stdout=vm_stat)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            cgroup, proc = base / "cgroup", base / "proc"
+            cgroup.mkdir()
+            proc.mkdir()
+            with patch.object(PROBE.subprocess, "run", side_effect=run), \
+                    patch.object(PROBE, "docker_vm_container", None):
+                result = PROBE.memory_snapshot(cgroup, proc)
+                self.assertEqual(PROBE.docker_vm_container, "postgres")
+            self.assertEqual(result["memorySource"], "darwin-vmstat")
+            self.assertEqual(result["memoryLimitBytes"], 17179869184)
+            self.assertEqual(result["workingSetBytes"], 17179869184 - 4500 * 16384)
+            self.assertEqual(result["memoryEvents"]["oom_kill"], 2)
+            self.assertEqual(result["dockerVm"], {
+                "memoryLimitBytes": 8 * 1024**3, "workingSetBytes": 15 * 1024**3 // 2})
+            self.assertGreater(result["dockerVm"]["workingSetBytes"],
+                               result["dockerVm"]["memoryLimitBytes"] * 0.875)
+
+    def test_darwin_memory_fails_closed_without_docker_vm_counters(self):
+        def run(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"]:
+                return SimpleNamespace(returncode=0, stdout="distroless\n")
+            return SimpleNamespace(returncode=126, stdout="")
+
+        with patch.object(PROBE.subprocess, "run", side_effect=run), \
+                patch.object(PROBE, "docker_vm_container", None):
+            with self.assertRaises(RuntimeError):
+                PROBE.docker_vm_memory()
+
+    def test_darwin_process_cpu_parses_ps_time_formats_and_spaced_names(self):
+        listing = (
+            "  101 /usr/sbin/syslogd 0:00.04\n"
+            "  202 java 12:34.56\n"
+            "  303 Google Chrome Helper 1-02:03:04\n"
+        )
+        with patch.object(
+            PROBE.subprocess, "run", return_value=SimpleNamespace(stdout=listing)
+        ):
+            counters = PROBE.darwin_process_cpu_counters()
+        self.assertEqual(counters["101"]["cpuSeconds"], 0.04)
+        self.assertEqual(counters["202"]["cpuSeconds"], 754.56)
+        self.assertEqual(counters["303"], {
+            "name": "Google Chrome Helper", "startTicks": 0, "cpuSeconds": 93784.0})
+
     def test_capacity_addresses_are_valid_and_do_not_overlap_old_pressure_blocks(self):
         import ipaddress
         blocks = PROBE.available_ip_blocks([(1000, 1000), (8192, 8192)], 8192)
@@ -132,6 +209,32 @@ class LoadSoakTest(unittest.TestCase):
             last = PROBE.event(499995)[0]["src_ip"]
             self.assertNotEqual(first, last)
             self.assertIn(ipaddress.ip_address(last), ipaddress.ip_network("198.18.0.0/15"))
+
+    def test_capacity_block_reserves_every_address_in_the_event_budget(self):
+        import ipaddress
+        size = PROBE.threshold_block_size("capacity")
+        self.assertEqual(PROBE.threshold_block_size("pressure"), 1000)
+        blocks = PROBE.available_ip_blocks([], size)
+        self.assertGreaterEqual(len(blocks), 2)
+        last_threshold = PROBE.CAPACITY_MAX_EVENTS - 1
+        self.assertGreaterEqual(last_threshold % 100, 95)
+        with patch.object(PROBE, "ip_base", blocks[0]):
+            first_run_last = ipaddress.ip_address(PROBE.event(last_threshold)[0]["src_ip"])
+        with patch.object(PROBE, "ip_base", blocks[1]):
+            second_run_first = ipaddress.ip_address(PROBE.event(95)[0]["src_ip"])
+        self.assertLess(first_run_last, second_run_first)
+        with patch.object(PROBE, "ip_base", blocks[-1]):
+            final = ipaddress.ip_address(PROBE.event(last_threshold)[0]["src_ip"])
+        self.assertIn(final, ipaddress.ip_network("198.18.0.0/15"))
+
+    def test_benign_host_cardinality_spreads_routing_keys(self):
+        with patch.object(PROBE, "RUN", "load-test"), patch.object(PROBE, "BENIGN_HOSTS", 4096):
+            first = PROBE.event(1)[0]["host"]
+            self.assertNotEqual(first, PROBE.event(2)[0]["host"])
+            self.assertEqual(first, PROBE.event(1 + 8192)[0]["host"])
+            self.assertTrue(first.endswith("-b-00001"))
+        with patch.object(PROBE, "RUN", "load-test"), patch.object(PROBE, "BENIGN_HOSTS", 32):
+            self.assertEqual(PROBE.event(1)[0]["host"], PROBE.event(33)[0]["host"])
 
     def test_pressure_plan_is_bounded_before_fixture_access(self):
         args = SimpleNamespace(mode="pressure", seconds=300, stages="10,25,50,100")

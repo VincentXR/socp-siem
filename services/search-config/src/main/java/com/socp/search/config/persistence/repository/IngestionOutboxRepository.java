@@ -69,12 +69,63 @@ public interface IngestionOutboxRepository extends TenantScopedRepository<Ingest
             """, nativeQuery = true)
     List<IngestionOutboxEvent> findDueIndependentHeads(@Param("now") Instant now);
 
+    /**
+     * Active statuses (PENDING/PROCESSING/DEAD/DISCARDED) match V21's partial
+     * active indexes so retained PUBLISHED history is never scanned.
+     */
+    default long countByStatus(String status) {
+        return "PUBLISHED".equals(status)
+                ? countTerminalByStatus(status)
+                : countActiveByStatus(status);
+    }
+
     @Query("select count(*) from IngestionOutboxEvent e where e.status = :status")
-    long countByStatus(@Param("status") String status);
+    long countTerminalByStatus(@Param("status") String status);
+
+    @Query(value = "select count(*) from t_ingestion_outbox "
+            + "where coalesce(status,'') <> 'PUBLISHED' and status = (select cast(:status as varchar))",
+            nativeQuery = true)
+    long countActiveByStatus(@Param("status") String status);
 
     @Query("select e from IngestionOutboxEvent e where e.tenantId = :tenantId and e.status = 'DEAD' "
             + "order by e.updatedAt asc limit 100")
     List<IngestionOutboxEvent> findDeadForTenant(@Param("tenantId") String tenantId);
+
+    default Instant findOldestCreatedAtByStatus(String status) {
+        return "PUBLISHED".equals(status)
+                ? findOldestTerminalCreatedAtByStatus(status)
+                : toInstant(findOldestActiveCreatedAtRaw(status));
+    }
+
+    @Query("select min(e.createdAt) from IngestionOutboxEvent e where e.status = :status")
+    Instant findOldestTerminalCreatedAtByStatus(@Param("status") String status);
+
+    @Query(value = "select min(created_at) from t_ingestion_outbox "
+            + "where coalesce(status,'') <> 'PUBLISHED' and status = (select cast(:status as varchar))",
+            nativeQuery = true)
+    Object findOldestActiveCreatedAtRaw(@Param("status") String status);
+
+    default Instant findOldestUpdatedAtByStatus(String status) {
+        return "PUBLISHED".equals(status)
+                ? findOldestTerminalUpdatedAtByStatus(status)
+                : toInstant(findOldestActiveUpdatedAtRaw(status));
+    }
+
+    @Query("select min(e.updatedAt) from IngestionOutboxEvent e where e.status = :status")
+    Instant findOldestTerminalUpdatedAtByStatus(@Param("status") String status);
+
+    @Query(value = "select min(updated_at) from t_ingestion_outbox "
+            + "where coalesce(status,'') <> 'PUBLISHED' and status = (select cast(:status as varchar))",
+            nativeQuery = true)
+    Object findOldestActiveUpdatedAtRaw(@Param("status") String status);
+
+    private static Instant toInstant(Object value) {
+        if (value == null) return null;
+        if (value instanceof Instant instant) return instant;
+        if (value instanceof java.time.OffsetDateTime odt) return odt.toInstant();
+        if (value instanceof java.sql.Timestamp ts) return ts.toInstant();
+        throw new IllegalStateException("Unexpected timestamp type: " + value.getClass().getName());
+    }
 
     // Fixed statuses let PostgreSQL use the maintenance indexes in generic plans.
     @Query("select count(*) from IngestionOutboxEvent e where e.status = 'PENDING'")
@@ -163,16 +214,22 @@ public interface IngestionOutboxRepository extends TenantScopedRepository<Ingest
     int markDead(@Param("id") String id, @Param("error") String error, @Param("now") Instant now, @Param("token") String token);
 
     // The locking CTE fixes a bounded candidate set and skips competing owners.
+    // Match V21's active-index predicate so stale recovery ignores retained history.
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @Query(value = "update t_ingestion_outbox set status = 'PENDING', claim_token = null, "
             + "processing_key = null, claimed_at = null, "
             + "next_attempt_at = :now, updated_at = :now where id in ( "
-            + "with candidates as (select id from t_ingestion_outbox where status = 'PROCESSING' and claimed_at < :cutoff "
+            + "with candidates as (select id from t_ingestion_outbox "
+            + "where coalesce(status,'') <> 'PUBLISHED' and status = (select cast('PROCESSING' as varchar)) "
+            + "and claimed_at < :cutoff "
             + "order by claimed_at, id limit :batchSize for update skip locked) select id from candidates) "
-            + "and status = 'PROCESSING' and claimed_at < :cutoff", nativeQuery = true)
+            + "and coalesce(status,'') <> 'PUBLISHED' and status = 'PROCESSING' and claimed_at < :cutoff",
+            nativeQuery = true)
     int recoverStaleBatch(@Param("cutoff") Instant cutoff, @Param("now") Instant now, @Param("batchSize") int batchSize);
 
+    // Match V28's retry partial index (status='PENDING' and attempts > 0) so
+    // exhaustion sweeps skip unattempted pending rows and retained history.
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @Query(value = "update t_ingestion_outbox set status = 'DEAD', claim_token = null, "

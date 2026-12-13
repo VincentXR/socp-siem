@@ -20,6 +20,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -27,6 +28,7 @@ import java.util.UUID;
 @Component
 public class SoarDispatchWorker {
     private static final Logger log = LoggerFactory.getLogger(SoarDispatchWorker.class);
+    private static final Duration RECOVERY_INTERVAL = Duration.ofSeconds(30);
     private final SoarDispatchOutboxRepository dispatches;
     private final SoarRunRepository runs;
     private final PlaybookVersionRepository versions;
@@ -35,6 +37,7 @@ public class SoarDispatchWorker {
     private final ObjectMapper mapper;
     private SoarRuntimeProperties runtimeProperties;
     private final String workerId = "soar-" + UUID.randomUUID().toString().substring(0, 12);
+    private volatile Instant nextRecoveryAt = Instant.EPOCH;
 
     public SoarDispatchWorker(SoarDispatchOutboxRepository dispatches, SoarRunRepository runs,
                               PlaybookVersionRepository versions, SoarDispatchState state,
@@ -73,6 +76,7 @@ public class SoarDispatchWorker {
     }
 
     private void recoverStaleClaims(Instant now) {
+        if (now.isBefore(nextRecoveryAt)) return;
         Instant cutoff = now.minusSeconds(120);
         for (var candidate : dispatches.findRecoveryCandidates(cutoff, SoarDispatchState.MAX_ATTEMPTS, 100)) {
             try {
@@ -82,6 +86,7 @@ public class SoarDispatchWorker {
                         redactFreeText(failure.getMessage(), 2048));
             }
         }
+        nextRecoveryAt = now.plus(RECOVERY_INTERVAL);
     }
 
     private void dispatch(SoarDispatchOutboxEntity candidate) {

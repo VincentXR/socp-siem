@@ -136,6 +136,20 @@ class SoarSignalWorkerCoverageTest {
     }
 
     @Test
+    void rapidTicksThrottleMaintenanceRecoveryAndExhaustionScans() {
+        given(temporal.isAvailable()).willReturn(false);
+
+        worker.tick();
+        worker.tick();
+        worker.tick();
+
+        verify(signals, org.mockito.Mockito.times(1))
+                .recoverStaleClaims(any(Instant.class), any(Instant.class), eq(10), eq(100));
+        verify(signals, org.mockito.Mockito.times(1))
+                .markExhausted(any(Instant.class), eq(10), eq(100));
+    }
+
+    @Test
     void lateSignalForTerminalRunIsCancelledWithoutTouchingTemporal() {
         SoarSignalOutboxEntity signal = signal("APPROVAL", "gate-terminal",
                 "{\"approve\":true,\"approvalKey\":\"gate-terminal\"}", 0);

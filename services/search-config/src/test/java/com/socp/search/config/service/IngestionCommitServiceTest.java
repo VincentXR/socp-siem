@@ -60,6 +60,19 @@ class IngestionCommitServiceTest {
                 Map.of("event.action", "auth_failed"));
         assertEquals("ac6b34c2a515aab82395183f3c06a974ccdc145dc1ffbf34c3cca789b65647d7",
                 IngestionEventIdentity.fingerprint(event));
+
+        var singleField = new SearchEvent("event-b", Instant.parse("2026-10-29T00:00:00Z"),
+                "auth", "host-b", "INFO", "ok", Map.of("tenant_id", "default"), Map.of());
+        var transientOnly = new SearchEvent("event-b", Instant.parse("2026-10-29T00:00:00Z"),
+                "auth", "host-b", "INFO", "ok", Map.of("ingested_at", "2026-10-29T00:00:01Z"), Map.of());
+        var emptyFields = new SearchEvent("event-b", Instant.parse("2026-10-29T00:00:00Z"),
+                "auth", "host-b", "INFO", "ok", Map.of(), Map.of());
+        assertEquals(IngestionEventIdentity.fingerprint(emptyFields),
+                IngestionEventIdentity.fingerprint(transientOnly));
+        TenantContext.set("default");
+        SearchEventEntity entity = SearchStore.toEntity(singleField);
+        assertEquals("{}", entity.getEcsJson());
+        assertEquals(IngestionEventIdentity.fingerprint(singleField), entity.getPayloadFingerprint());
     }
 
     @BeforeEach

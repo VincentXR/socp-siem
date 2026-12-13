@@ -39,6 +39,8 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
     private static final long DEFAULT_RETENTION_MS = Duration.ofDays(30).toMillis();
     private static final int DEFAULT_MAX_DRAIN_ROUNDS = 64;
     private static final long DEFAULT_MAX_DRAIN_DURATION_MS = 2_000L;
+    private static final long DEFAULT_BACKLOG_METRICS_INTERVAL_MS = 5_000L;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
     private static final Duration DISCARDED_RETENTION = Duration.ofDays(30);
     private static final int MAX_ERROR_LENGTH = 1024;
     private static final int MAX_COHORT_CONCURRENCY = 4;
@@ -63,6 +65,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
     private final int cleanupMaxBatches;
     private final int maxDrainRounds;
     private final long maxDrainDurationNanos;
+    private final long backlogMetricsIntervalMs;
     private IngestionOutboxBatchService batchService;
     private final AtomicInteger claimBatchSizeGauge = new AtomicInteger();
     private final AtomicLong pendingCountGauge = new AtomicLong();
@@ -72,6 +75,8 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
     private final AtomicInteger drainRoundsGauge = new AtomicInteger();
     private final AtomicLong drainDurationMsGauge = new AtomicLong();
     private volatile Instant nextRecoveryAt = Instant.EPOCH;
+    private volatile Instant nextExhaustionAt = Instant.EPOCH;
+    private volatile Instant nextBacklogMetricsAt = Instant.EPOCH;
 
     @Autowired
     public IngestionOutboxPublisher(IngestionOutboxRepository repository,
@@ -86,7 +91,8 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
                 properties.getOutbox().getCleanupMaxBatches(),
                 properties.getOutbox().getMaxDrainRounds(),
                 properties.getOutbox().getMaxDrainDurationMs(),
-                properties.getOutbox().getCohortConcurrency());
+                properties.getOutbox().getCohortConcurrency(),
+                properties.getOutbox().getBacklogMetricsIntervalMs());
     }
 
     public IngestionOutboxPublisher(IngestionOutboxRepository repository,
@@ -115,6 +121,17 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
                              int concurrency, int maxAttempts, long retentionMs,
                              int cleanupBatchSize, int cleanupMaxBatches,
                              int maxDrainRounds, long maxDrainDurationMs, int cohortConcurrency) {
+        this(repository, producer, meterRegistry, concurrency, maxAttempts, retentionMs,
+                cleanupBatchSize, cleanupMaxBatches, maxDrainRounds, maxDrainDurationMs,
+                cohortConcurrency, DEFAULT_BACKLOG_METRICS_INTERVAL_MS);
+    }
+
+    IngestionOutboxPublisher(IngestionOutboxRepository repository,
+                             KafkaEventProducer producer, MeterRegistry meterRegistry,
+                             int concurrency, int maxAttempts, long retentionMs,
+                             int cleanupBatchSize, int cleanupMaxBatches,
+                             int maxDrainRounds, long maxDrainDurationMs, int cohortConcurrency,
+                             long backlogMetricsIntervalMs) {
         this.repository = repository;
         this.producer = producer;
         this.meterRegistry = meterRegistry;
@@ -131,6 +148,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
         this.maxDrainRounds = Math.max(1, Math.min(1_000, maxDrainRounds));
         this.maxDrainDurationNanos = Duration.ofMillis(
                 Math.max(10L, Math.min(60_000L, maxDrainDurationMs))).toNanos();
+        this.backlogMetricsIntervalMs = Math.max(0L, Math.min(60_000L, backlogMetricsIntervalMs));
         if (meterRegistry != null) {
             io.micrometer.core.instrument.Gauge.builder("socp.ingestion.outbox.claim.batch.size",
                     claimBatchSizeGauge, AtomicInteger::get).register(meterRegistry);
@@ -195,7 +213,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
     public void publish() {
         if (stopping.get()) return;
         if (!producer.isEnabled()) {
-            updateBacklogMetrics(0, Instant.now());
+            updateBacklogMetrics(0, Instant.now(), false);
             return;
         }
         if (!activeDrain.compareAndSet(false, true)) return;
@@ -210,8 +228,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
             Instant maintenanceAt = Instant.now();
             int recovered = recoverStaleIfDue(maintenanceAt);
             if (recovered > 0) lifecycle("recovered", recovered);
-            int exhausted = timed(Operation.EXHAUSTED,
-                    () -> repository.markExhaustedBatch(maxAttempts, "retry limit reached", maintenanceAt, 100));
+            int exhausted = markExhaustedIfDue(maintenanceAt);
             if (exhausted > 0) {
                 log.error("Ingestion outbox rows moved to DEAD after retry limit count={}", exhausted);
                 lifecycle("dead", exhausted);
@@ -245,7 +262,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
             log.warn("Ingestion outbox scan failed; next scan will retry: {}", failure.toString());
         } finally {
             activeDrain.set(false);
-            boolean backlogSucceeded = updateBacklogMetrics(lastBatchSize, Instant.now());
+            boolean backlogSucceeded = updateBacklogMetrics(lastBatchSize, Instant.now(), !drainSucceeded);
             recordDrain(rounds, System.nanoTime() - started);
             recordOperation(Operation.DRAIN, started, drainSucceeded && backlogSucceeded);
         }
@@ -540,11 +557,14 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
         drainDurationMsGauge.set(Math.max(0L, Duration.ofNanos(durationNanos).toMillis()));
     }
 
-    private boolean updateBacklogMetrics(int claimBatchSize, Instant now) {
+    private boolean updateBacklogMetrics(int claimBatchSize, Instant now, boolean force) {
         if (meterRegistry == null) return true;
+        claimBatchSizeGauge.set(claimBatchSize);
+        if (!force && backlogMetricsIntervalMs > 0 && now.isBefore(nextBacklogMetricsAt)) {
+            return true;
+        }
         long started = System.nanoTime();
         boolean succeeded = false;
-        claimBatchSizeGauge.set(claimBatchSize);
         try {
             pendingCountGauge.set(repository.countPending());
             Instant oldest = repository.findOldestPendingCreatedAt();
@@ -555,6 +575,9 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
             oldestDeadAgeSecondsGauge.set(oldestDead == null
                     ? 0 : Math.max(0, Duration.between(oldestDead, now).toSeconds()));
             succeeded = true;
+            if (backlogMetricsIntervalMs > 0) {
+                nextBacklogMetricsAt = now.plusMillis(backlogMetricsIntervalMs);
+            }
         } catch (RuntimeException failure) {
             log.warn("Ingestion outbox backlog metrics deferred: {}", failure.toString());
         } finally {
@@ -567,8 +590,20 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
         if (now.isBefore(nextRecoveryAt)) return 0;
         int recovered = timed(Operation.STALE,
                 () -> repository.recoverStaleBatch(now.minus(Duration.ofMinutes(2)), now, 100));
-        nextRecoveryAt = now.plus(Duration.ofSeconds(30));
+        nextRecoveryAt = now.plus(MAINTENANCE_INTERVAL);
         return recovered;
+    }
+
+    /**
+     * Claimed exhaustion transitions directly to DEAD in {@link #scheduleRetry};
+     * the batch sweep is a periodic safety net kept off high-frequency triggers.
+     */
+    private int markExhaustedIfDue(Instant now) {
+        if (now.isBefore(nextExhaustionAt)) return 0;
+        int exhausted = timed(Operation.EXHAUSTED,
+                () -> repository.markExhaustedBatch(maxAttempts, "retry limit reached", now, 100));
+        nextExhaustionAt = now.plus(MAINTENANCE_INTERVAL);
+        return exhausted;
     }
 
     private boolean deliver(IngestionOutboxEvent event) {

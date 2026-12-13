@@ -44,6 +44,8 @@ public class OutboxPublisher {
     private static final long DEFAULT_MAX_DRAIN_DURATION_MS = 2_000L;
     private static final int DEFAULT_CLEANUP_BATCH_SIZE = 1_000;
     private static final int DEFAULT_CLEANUP_MAX_BATCHES = 10;
+    private static final long DEFAULT_BACKLOG_METRICS_INTERVAL_MS = 5_000L;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
     private static final int MAX_ERROR_LENGTH = 1024;
 
     private final OutboxRepository outboxRepo;
@@ -57,7 +59,10 @@ public class OutboxPublisher {
     private final long maxDrainDurationNanos;
     private final int cleanupBatchSize;
     private final int cleanupMaxBatches;
+    private final long backlogMetricsIntervalMs;
     private volatile Instant nextRecoveryAt = Instant.EPOCH;
+    private volatile Instant nextExhaustionAt = Instant.EPOCH;
+    private volatile Instant nextBacklogMetricsAt = Instant.EPOCH;
 
     @Autowired
     public OutboxPublisher(OutboxRepository outboxRepo, AlertKafkaPublisher kafkaPublisher,
@@ -66,7 +71,8 @@ public class OutboxPublisher {
         this(outboxRepo, kafkaPublisher, performanceMetrics,
                 properties.getDeliveryConcurrency(), properties.getMaxAttempts(), properties.getRetentionMs(),
                 properties.getMaxDrainRounds(), properties.getMaxDrainDurationMs(),
-                properties.getCleanupBatchSize(), properties.getCleanupMaxBatches());
+                properties.getCleanupBatchSize(), properties.getCleanupMaxBatches(),
+                properties.getBacklogMetricsIntervalMs());
     }
 
     public OutboxPublisher(OutboxRepository outboxRepo, AlertKafkaPublisher kafkaPublisher,
@@ -91,6 +97,17 @@ public class OutboxPublisher {
                            int concurrency, int maxAttempts, long retentionMs,
                            int maxDrainRounds, long maxDrainDurationMs,
                            int cleanupBatchSize, int cleanupMaxBatches) {
+        this(outboxRepo, kafkaPublisher, performanceMetrics, concurrency, maxAttempts, retentionMs,
+                maxDrainRounds, maxDrainDurationMs, cleanupBatchSize, cleanupMaxBatches,
+                DEFAULT_BACKLOG_METRICS_INTERVAL_MS);
+    }
+
+    public OutboxPublisher(OutboxRepository outboxRepo, AlertKafkaPublisher kafkaPublisher,
+                           AlertPerformanceMetrics performanceMetrics,
+                           int concurrency, int maxAttempts, long retentionMs,
+                           int maxDrainRounds, long maxDrainDurationMs,
+                           int cleanupBatchSize, int cleanupMaxBatches,
+                           long backlogMetricsIntervalMs) {
         this.outboxRepo = outboxRepo;
         this.kafkaPublisher = kafkaPublisher;
         this.performanceMetrics = performanceMetrics;
@@ -105,6 +122,7 @@ public class OutboxPublisher {
                 Math.max(10L, Math.min(60_000L, maxDrainDurationMs))).toNanos();
         this.cleanupBatchSize = Math.max(1, Math.min(10_000, cleanupBatchSize));
         this.cleanupMaxBatches = Math.max(1, Math.min(100, cleanupMaxBatches));
+        this.backlogMetricsIntervalMs = Math.max(0L, Math.min(60_000L, backlogMetricsIntervalMs));
     }
 
     private final java.util.concurrent.atomic.AtomicBoolean activeDrain = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -139,6 +157,7 @@ public class OutboxPublisher {
         if (!activeDrain.compareAndSet(false, true)) return;
         long started = System.nanoTime();
         int rounds = 0;
+        boolean drainSucceeded = false;
         try {
             Instant now = Instant.now();
             int recovered = recoverStaleIfDue(now);
@@ -146,7 +165,7 @@ public class OutboxPublisher {
                 log.warn("Recovered stale Alert outbox claims count={}", recovered);
                 lifecycle("recovered", recovered);
             }
-            int exhausted = outboxRepo.markExhaustedBatch(maxAttempts, "retry limit reached", now, 100);
+            int exhausted = markExhaustedIfDue(now);
             if (exhausted > 0) {
                 log.error("Alert outbox rows moved to DEAD after retry limit count={}", exhausted);
                 lifecycle("dead", exhausted);
@@ -165,24 +184,31 @@ public class OutboxPublisher {
                         event -> TenantContext.runWith(event.getTenantId(), () -> deliver(event)));
                 if (pending.size() < 100) break;
             }
+            drainSucceeded = true;
         } catch (Exception failure) {
             log.warn("Alert outbox scan failed; next scan will retry: {}", failure.toString());
         } finally {
             activeDrain.set(false);
             if (performanceMetrics != null) {
                 performanceMetrics.outboxDrain("alarm_event", rounds, System.nanoTime() - started);
-                refreshBacklog();
+                refreshBacklog(Instant.now(), !drainSucceeded);
             }
         }
     }
 
-    private void refreshBacklog() {
+    private void refreshBacklog(Instant now, boolean force) {
+        if (!force && backlogMetricsIntervalMs > 0 && now.isBefore(nextBacklogMetricsAt)) {
+            return;
+        }
         try {
             performanceMetrics.outboxBacklog("alarm_event",
                     outboxRepo.countByStatus("PENDING"),
                     outboxRepo.findOldestCreatedAtByStatus("PENDING"),
                     outboxRepo.countByStatus("DEAD"),
                     outboxRepo.findOldestUpdatedAtByStatus("DEAD"));
+            if (backlogMetricsIntervalMs > 0) {
+                nextBacklogMetricsAt = now.plusMillis(backlogMetricsIntervalMs);
+            }
         } catch (RuntimeException failure) {
             log.warn("Alert outbox backlog metrics deferred: {}", failure.toString());
         }
@@ -191,8 +217,15 @@ public class OutboxPublisher {
     private int recoverStaleIfDue(Instant now) {
         if (now.isBefore(nextRecoveryAt)) return 0;
         int recovered = outboxRepo.recoverStaleBatch(now.minus(Duration.ofMinutes(2)), now, 100);
-        nextRecoveryAt = now.plus(Duration.ofSeconds(30));
+        nextRecoveryAt = now.plus(MAINTENANCE_INTERVAL);
         return recovered;
+    }
+
+    private int markExhaustedIfDue(Instant now) {
+        if (now.isBefore(nextExhaustionAt)) return 0;
+        int exhausted = outboxRepo.markExhaustedBatch(maxAttempts, "retry limit reached", now, 100);
+        nextExhaustionAt = now.plus(MAINTENANCE_INTERVAL);
+        return exhausted;
     }
 
     private void deliver(OutboxEvent event) {

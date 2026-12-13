@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -22,12 +23,14 @@ public class SoarSignalWorker {
     private static final Logger log = LoggerFactory.getLogger(SoarSignalWorker.class);
     private static final int MAX_ATTEMPTS = 10;
     private static final int BATCH_SIZE = 100;
+    private static final Duration MAINTENANCE_INTERVAL = Duration.ofSeconds(30);
     private final SoarSignalOutboxRepository signals;
     private final SoarRunRepository runs;
     private final TemporalExecutor temporal;
     private final ObjectMapper mapper;
     private SoarRuntimeProperties runtimeProperties;
     private final String workerId = "soar-signal-" + UUID.randomUUID().toString().substring(0, 12);
+    private volatile Instant nextMaintenanceAt = Instant.EPOCH;
 
     public SoarSignalWorker(SoarSignalOutboxRepository signals, SoarRunRepository runs,
                               TemporalExecutor temporal, ObjectMapper mapper) {
@@ -44,8 +47,7 @@ public class SoarSignalWorker {
     @TenantSystemJob
     public void tick() {
         Instant now = Instant.now();
-        signals.recoverStaleClaims(now.minusSeconds(120), now, MAX_ATTEMPTS, BATCH_SIZE);
-        signals.markExhausted(now, MAX_ATTEMPTS, BATCH_SIZE);
+        runMaintenanceIfDue(now);
         if (runtimeProperties != null && !runtimeProperties.isExecutionEnabled()) return;
         if (!temporal.isAvailable()) return;
         List<SoarSignalOutboxEntity> pending = signals
@@ -58,6 +60,13 @@ public class SoarSignalWorker {
                 log.warn("SOAR signal delivery failed id={}: {}", signal.getId(), redactFreeText(failure.getMessage(), 2048));
             }
         }
+    }
+
+    private void runMaintenanceIfDue(Instant now) {
+        if (now.isBefore(nextMaintenanceAt)) return;
+        signals.recoverStaleClaims(now.minusSeconds(120), now, MAX_ATTEMPTS, BATCH_SIZE);
+        signals.markExhausted(now, MAX_ATTEMPTS, BATCH_SIZE);
+        nextMaintenanceAt = now.plus(MAINTENANCE_INTERVAL);
     }
 
     private void deliver(SoarSignalOutboxEntity signal) {

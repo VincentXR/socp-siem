@@ -1082,6 +1082,33 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         } finally { jdbc.execute("drop function skip_prefix_claim()"); }
     }
 
+    @Test void activeBacklogAndMaintenanceQueriesUsePartialIndexWithoutHistoryScan() throws Exception {
+        jdbc.execute("""
+                insert into t_ingestion_outbox
+                    (id, tenant_id, event_id, routing_key, payload, status, attempts,
+                     next_attempt_at, published_at, created_at, updated_at)
+                select 'hist-' || i, 'tenant-a', 'hist-' || i, 'key-' || (i % 64), '{}',
+                       'PUBLISHED', 1, timestamp '2026-09-01', timestamp '2026-09-01',
+                       timestamp '2026-09-01', timestamp '2026-09-01'
+                from generate_series(1, 20000) i
+                """);
+        jdbc.execute("analyze t_ingestion_outbox");
+        insert(0, "active-key");
+        for (String method : List.of("countActiveByStatus", "findOldestActiveCreatedAtRaw", "findOldestActiveUpdatedAtRaw")) {
+            String sql = IngestionOutboxRepository.class.getMethod(method, String.class)
+                    .getAnnotation(Query.class).value().replace(":status", "'PENDING'");
+            String plan = String.join("\n", jdbc.queryForList("EXPLAIN " + sql, String.class));
+            assertFalse(plan.contains("Seq Scan"), method + " must use active partial index:\n" + plan);
+        }
+        String exhaustedSql = IngestionOutboxRepository.class
+                .getMethod("markExhaustedBatch", int.class, String.class, java.time.Instant.class, int.class)
+                .getAnnotation(Query.class).value()
+                .replace(":maxAttempts", "12").replace(":reason", "'limit'")
+                .replace(":now", "timestamp '2026-09-01'").replace(":batchSize", "100");
+        String exhaustedPlan = String.join("\n", jdbc.queryForList("EXPLAIN " + exhaustedSql, String.class));
+        assertFalse(exhaustedPlan.contains("Seq Scan"), "markExhaustedBatch must use active partial index:\n" + exhaustedPlan);
+    }
+
     private void vacuumFixture(boolean analyze) throws java.sql.SQLException {
         // Heap maintenance is fixture preparation, not the measured selector.
         // A separate connection keeps its budget out of the repository pool.

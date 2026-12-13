@@ -25,6 +25,36 @@ public final class OutboxDeliveryExecutor implements AutoCloseable {
     }
 
     /**
+     * Reserve a single delivery permit for a pre-grouped transport batch (such
+     * as a ClickHouse multi-row insert) before its durable claim. Claim and
+     * receipt callbacks remain outside transport I/O.
+     */
+    public <T, C, R> boolean deliverClaimedSingleCallBatch(List<T> candidates, long deadlineNanos,
+            Function<List<T>, List<C>> claim, Function<List<C>, List<R>> delivery, Consumer<List<R>> acknowledge) {
+        if (candidates.isEmpty()) return true;
+        if (executor.isShutdown()) throw new java.util.concurrent.RejectedExecutionException("delivery executor closed");
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) return false;
+        try {
+            if (!permits.tryAcquire(1, remaining, TimeUnit.NANOSECONDS)) return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        try {
+            if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadlineNanos) return false;
+            if (executor.isShutdown()) throw new java.util.concurrent.RejectedExecutionException("delivery executor closed");
+            List<C> claimed = List.copyOf(claim.apply(List.copyOf(candidates)));
+            if (claimed.isEmpty()) return true;
+            List<R> outcomes = CompletableFuture.supplyAsync(() -> delivery.apply(claimed), executor).join();
+            acknowledge.accept(outcomes);
+            return true;
+        } finally {
+            permits.release(1);
+        }
+    }
+
+    /**
      * Reserve a whole bounded cohort before its durable claim. Claim and receipt
      * callbacks each finish their transaction outside transport I/O. All claimed
      * work is joined before capacity is released, including on failure or shutdown.

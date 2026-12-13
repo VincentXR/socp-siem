@@ -147,4 +147,49 @@ class RuleChangePublisherTest {
         } finally { release.countDown(); }
         first.get(5, java.util.concurrent.TimeUnit.SECONDS);
     }
+
+    @Test
+    void flushThrottlesMaintenanceAndBacklogQueriesAcrossRapidPolls() {
+        RuleChangeOutboxRepository repository = mock(RuleChangeOutboxRepository.class);
+        var metrics = mock(com.socp.detect.web.metrics.DetectionPerformanceMetrics.class);
+        RuleChangePublisher publisher = new RuleChangePublisher(repository, metrics);
+        when(repository.findTop100ByStatusAndNextAttemptAtLessThanEqualOrderByCreatedAtAsc(eq("PENDING"), any()))
+                .thenReturn(List.of());
+
+        for (int i = 0; i < 5; i++) {
+            publisher.flush();
+        }
+
+        verify(repository, org.mockito.Mockito.times(1)).recoverStaleBatch(any(), any(), eq(100));
+        verify(repository, org.mockito.Mockito.times(1)).markExhaustedBatch(eq(12), eq("retry limit reached"), any(), eq(100));
+        verify(repository, org.mockito.Mockito.times(1)).countByStatus("PENDING");
+        verify(repository, org.mockito.Mockito.times(1)).countByStatus("DEAD");
+    }
+
+    @Test
+    void apiRoleAndDisabledFlushesThrottleBacklogQueries() {
+        RuleChangeOutboxRepository apiRepository = mock(RuleChangeOutboxRepository.class);
+        var apiMetrics = mock(com.socp.detect.web.metrics.DetectionPerformanceMetrics.class);
+        RuleChangePublisher apiPublisher = new RuleChangePublisher(apiRepository, apiMetrics);
+        org.springframework.test.util.ReflectionTestUtils.setField(apiPublisher, "runtimeRole", "api");
+
+        for (int i = 0; i < 5; i++) {
+            apiPublisher.flush();
+        }
+
+        verify(apiRepository, org.mockito.Mockito.times(1)).countByStatus("PENDING");
+        verify(apiRepository, org.mockito.Mockito.times(1)).countByStatus("DEAD");
+
+        RuleChangeOutboxRepository disabledRepository = mock(RuleChangeOutboxRepository.class);
+        var disabledMetrics = mock(com.socp.detect.web.metrics.DetectionPerformanceMetrics.class);
+        RuleChangePublisher disabledPublisher = new RuleChangePublisher(disabledRepository, disabledMetrics);
+        org.springframework.test.util.ReflectionTestUtils.setField(disabledPublisher, "enabled", false);
+
+        for (int i = 0; i < 5; i++) {
+            disabledPublisher.flush();
+        }
+
+        verify(disabledRepository, org.mockito.Mockito.times(1)).countByStatus("PENDING");
+        verify(disabledRepository, org.mockito.Mockito.times(1)).countByStatus("DEAD");
+    }
 }

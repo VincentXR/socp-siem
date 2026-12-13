@@ -1,0 +1,17 @@
+<clickhouse>
+    <!-- Keep single-node local/rehearsal ClickHouse comfortably inside its 768 MiB container cap.
+         Default ClickHouse 25.x background system log tables (especially system.metric_log)
+         accumulate MergeTree parts and push RSS past 610/691 MiB under sustained alert load. -->
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <trace_log remove="1"/>
+    <part_log remove="1"/>
+    <query_log remove="1"/>
+    <query_views_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <text_log remove="1"/>
+    <error_log remove="1"/>
+    <mark_cache_size>67108864</mark_cache_size>
+    <uncompressed_cache_size>33554432</uncompressed_cache_size>
+</clickhouse>

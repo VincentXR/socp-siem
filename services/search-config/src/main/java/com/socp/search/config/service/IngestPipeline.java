@@ -48,6 +48,12 @@ public class IngestPipeline {
     private final AtomicReference<Double> eps = new AtomicReference<>(0.0);
 
     private final boolean forwardHttp;
+    private volatile IngestionBackpressure backpressure;
+
+    @Autowired(required = false)
+    void configureBackpressure(IngestionBackpressure backpressure) {
+        this.backpressure = backpressure;
+    }
 
     @Autowired
     public IngestPipeline(IngestEventNormalizer normalizer, IngestionCommitService commitService,
@@ -101,6 +107,8 @@ public class IngestPipeline {
      */
     @Transactional
     public Map<String, Object> process(String body, String defaultCollector, String idempotencyKey) {
+        IngestionBackpressure guard = backpressure;
+        if (guard != null) guard.check();
         if (idempotencyKey != null) {
             idempotencyKey = idempotencyKey.trim();
             if (idempotencyKey.length() > 256) {

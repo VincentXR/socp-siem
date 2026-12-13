@@ -816,6 +816,24 @@ class IngestionOutboxPublisherTest {
     }
 
     @Test
+    void disabledKafkaThrottlesBacklogMetricsAcrossRapidPolls() {
+        IngestionOutboxRepository repository = mock(IngestionOutboxRepository.class);
+        KafkaEventProducer producer = mock(KafkaEventProducer.class);
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        when(producer.isEnabled()).thenReturn(false);
+        publisher = new IngestionOutboxPublisher(repository, producer, registry,
+                1, 12, 60_000L, 100, 2);
+
+        for (int i = 0; i < 5; i++) {
+            publisher.publish();
+        }
+
+        verify(repository, org.mockito.Mockito.times(1)).countPending();
+        verify(repository, org.mockito.Mockito.times(1)).countDead();
+        assertEquals(1, operationCount(registry, "backlog_metrics", "success"));
+    }
+
+    @Test
     void throttlesStaleClaimRecoveryIndependentlyFromFastPolling() {
         IngestionOutboxRepository repository = mock(IngestionOutboxRepository.class);
         KafkaEventProducer producer = mock(KafkaEventProducer.class);
@@ -925,6 +943,8 @@ class IngestionOutboxPublisherTest {
         assertEquals(2, operationCount(registry, "selection", "success"));
         assertEquals(2, operationCount(registry, "drain", "success"));
         assertEquals(1, operationCount(registry, "stale", "success"));
+        assertEquals(1, operationCount(registry, "exhausted", "success"));
+        assertEquals(1, operationCount(registry, "backlog_metrics", "success"));
     }
 
     @Test

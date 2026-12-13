@@ -286,6 +286,89 @@ class OsIndexerConsumerTest {
     }
 
     @Test
+    void indexesDistinctPartitionsConcurrently() {
+        OsEventWriter writer = mock(OsEventWriter.class);
+        java.util.concurrent.CountDownLatch bothInFlight = new java.util.concurrent.CountDownLatch(2);
+        when(writer.writeEventsAndAwait(anyList())).thenAnswer(invocation -> {
+            bothInFlight.countDown();
+            assertTrue(bothInFlight.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "partition bulks must overlap");
+            @SuppressWarnings("unchecked")
+            List<SearchEvent> events = invocation.getArgument(0, List.class);
+            return acknowledged(events.getFirst().eventId());
+        });
+        OsIndexerConsumer indexer = new OsIndexerConsumer(writer);
+        @SuppressWarnings("unchecked")
+        KafkaConsumer<String, String> kafka = mock(KafkaConsumer.class);
+        TopicPartition first = new TopicPartition("socp-events", 0);
+        TopicPartition second = new TopicPartition("socp-events", 1);
+        ConsumerRecords<String, String> records = new ConsumerRecords<>(Map.of(
+                first, List.of(new ConsumerRecord<>("socp-events", 0, 10L, "event-1", EVENT)),
+                second, List.of(new ConsumerRecord<>("socp-events", 1, 20L, "event-2", eventJson("event-2")))));
+
+        assertTrue(indexer.processRecords(kafka, records));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<TopicPartition, OffsetAndMetadata>> offsets = ArgumentCaptor.forClass(Map.class);
+        verify(kafka).commitSync(offsets.capture());
+        assertEquals(11L, offsets.getValue().get(first).offset());
+        assertEquals(21L, offsets.getValue().get(second).offset());
+    }
+
+    @Test
+    void concurrencyOneKeepsPartitionProcessingSerial() {
+        OsEventWriter writer = mock(OsEventWriter.class);
+        java.util.concurrent.atomic.AtomicInteger active = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger maxActive = new java.util.concurrent.atomic.AtomicInteger();
+        when(writer.writeEventsAndAwait(anyList())).thenAnswer(invocation -> {
+            maxActive.accumulateAndGet(active.incrementAndGet(), Math::max);
+            try {
+                Thread.sleep(50);
+            } finally {
+                active.decrementAndGet();
+            }
+            @SuppressWarnings("unchecked")
+            List<SearchEvent> events = invocation.getArgument(0, List.class);
+            return acknowledged(events.getFirst().eventId());
+        });
+        OpenSearchIndexerProperties properties = new OpenSearchIndexerProperties();
+        properties.setConcurrency(1);
+        OsIndexerConsumer indexer = new OsIndexerConsumer(writer, new KafkaProperties(), properties, null);
+        @SuppressWarnings("unchecked")
+        KafkaConsumer<String, String> kafka = mock(KafkaConsumer.class);
+        TopicPartition first = new TopicPartition("socp-events", 0);
+        TopicPartition second = new TopicPartition("socp-events", 1);
+        ConsumerRecords<String, String> records = new ConsumerRecords<>(Map.of(
+                first, List.of(new ConsumerRecord<>("socp-events", 0, 10L, "event-1", EVENT)),
+                second, List.of(new ConsumerRecord<>("socp-events", 1, 20L, "event-2", eventJson("event-2")))));
+
+        assertTrue(indexer.processRecords(kafka, records));
+
+        assertEquals(1, maxActive.get());
+        verify(kafka).commitSync(org.mockito.ArgumentMatchers.<Map<TopicPartition, OffsetAndMetadata>>any());
+    }
+
+    @Test
+    void partitionTaskFailurePropagatesWithoutCommitting() {
+        OsEventWriter writer = mock(OsEventWriter.class);
+        when(writer.writeEventsAndAwait(anyList())).thenThrow(new IllegalStateException("bulk exploded"));
+        OsIndexerConsumer indexer = new OsIndexerConsumer(writer);
+        @SuppressWarnings("unchecked")
+        KafkaConsumer<String, String> kafka = mock(KafkaConsumer.class);
+        TopicPartition first = new TopicPartition("socp-events", 0);
+        TopicPartition second = new TopicPartition("socp-events", 1);
+        ConsumerRecords<String, String> records = new ConsumerRecords<>(Map.of(
+                first, List.of(new ConsumerRecord<>("socp-events", 0, 10L, "event-1", EVENT)),
+                second, List.of(new ConsumerRecord<>("socp-events", 1, 20L, "event-2", eventJson("event-2")))));
+
+        assertThrows(IllegalStateException.class, () -> indexer.processRecords(kafka, records));
+
+        verify(kafka, never()).commitSync(org.mockito.ArgumentMatchers.<Map<TopicPartition, OffsetAndMetadata>>any());
+        verify(kafka, never()).seek(org.mockito.ArgumentMatchers.any(TopicPartition.class),
+                org.mockito.ArgumentMatchers.anyLong());
+    }
+
+    @Test
     void diagnosticDlqEnvelopeCarriesSourceIdentityAndFailureContext() throws Exception {
         ConsumerRecord<String, String> record = record(42L, "event-1");
         OsIndexerConsumer.InvalidRecord failure = new OsIndexerConsumer.InvalidRecord(

@@ -13,6 +13,7 @@ public class AlertOutboxProperties {
     private long maxDrainDurationMs = 2_000L;
     private int cleanupBatchSize = 1_000;
     private int cleanupMaxBatches = 10;
+    private long backlogMetricsIntervalMs = 5_000L;
 
     public int getDeliveryConcurrency() { return deliveryConcurrency; }
     public void setDeliveryConcurrency(int deliveryConcurrency) { this.deliveryConcurrency = deliveryConcurrency; }
@@ -28,4 +29,8 @@ public class AlertOutboxProperties {
     public void setCleanupBatchSize(int cleanupBatchSize) { this.cleanupBatchSize = cleanupBatchSize; }
     public int getCleanupMaxBatches() { return cleanupMaxBatches; }
     public void setCleanupMaxBatches(int cleanupMaxBatches) { this.cleanupMaxBatches = cleanupMaxBatches; }
+    public long getBacklogMetricsIntervalMs() { return backlogMetricsIntervalMs; }
+    public void setBacklogMetricsIntervalMs(long backlogMetricsIntervalMs) {
+        this.backlogMetricsIntervalMs = backlogMetricsIntervalMs;
+    }
 }
