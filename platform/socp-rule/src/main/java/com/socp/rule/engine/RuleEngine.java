@@ -48,6 +48,7 @@ public final class RuleEngine implements AutoCloseable {
     private final RuleExecutionScope executionScope;
     private final Runnable durableCommitGuard;
     private volatile Map<String, String> stateCompatibilityVersions;
+    private List<Rule> rulesWithConfiguredVersions;
     private volatile Map<String, String> ruleDefinitions;
     private static final int QUEUE_CAPACITY = 100_000;
     public static final int MAX_BATCH_EVENTS = 128;
@@ -213,6 +214,7 @@ public final class RuleEngine implements AutoCloseable {
                 ? Map.of() : Map.copyOf(stateCompatibilityVersions);
         this.routingDimensions = routingDimensions == null ? Map.of() : Map.copyOf(routingDimensions);
         this.ruleDefinitions = ruleDefinitions == null ? Map.of() : Map.copyOf(ruleDefinitions);
+        matchConfiguredVersions(rulesRef.get());
     }
 
     public void start() {
@@ -560,7 +562,9 @@ public final class RuleEngine implements AutoCloseable {
                         List<Alert> candidates = evaluateRules(input.event(), currentUndo, selected);
                         result = new DetectionResult(input.event(), input.position(), ruleVersions(selected),
                                 stateChanges(currentUndo, selected), candidates, candidates,
-                                DetectionResult.SuppressionDecision.none(candidates, candidates),
+                                suppressor != null && candidates.isEmpty()
+                                        ? DetectionResult.SuppressionDecision.window(candidates, candidates)
+                                        : DetectionResult.SuppressionDecision.none(candidates, candidates),
                                 DetectionDelivery.isRouted(input.event())
                                         ? DetectionDelivery.deliveryId(input.event()) : input.event().scopedId());
                     }
@@ -586,14 +590,16 @@ public final class RuleEngine implements AutoCloseable {
                 for (Prepared item : prepared) {
                     DetectionResult evaluated = item.result();
                     try (RuleExecutionScope.Scope ignored = item.item().scope().open(evaluated.event());
-                         Suppressor.Batch reservation = suppressor == null ? null : suppressor.begin(evaluated.candidates())) {
+                         Suppressor.Batch reservation = suppressor == null || evaluated.candidates().isEmpty()
+                                 ? null : suppressor.begin(evaluated.candidates())) {
                         List<Alert> emitted = reservation == null ? evaluated.candidates() : reservation.alerts();
-                        suppressedCount.addAndGet(Math.max(0, evaluated.candidates().size() - emitted.size()));
+                        if (emitted.size() < evaluated.candidates().size()) {
+                            suppressedCount.addAndGet(evaluated.candidates().size() - emitted.size());
+                        }
                         notifyEvaluationCompleted(evaluated.event(), emitted.size());
-                        DetectionResult result = new DetectionResult(evaluated.event(), evaluated.inputPosition(),
+                        DetectionResult result = reservation == null ? evaluated : new DetectionResult(evaluated.event(), evaluated.inputPosition(),
                                 evaluated.ruleVersions(), evaluated.stateChanges(), evaluated.candidates(), emitted,
-                                reservation == null ? DetectionResult.SuppressionDecision.none(evaluated.candidates(), emitted)
-                                        : DetectionResult.SuppressionDecision.window(evaluated.candidates(), emitted),
+                                DetectionResult.SuppressionDecision.window(evaluated.candidates(), emitted),
                                 evaluated.idempotencyKey());
                         entries.add(new BatchEventAlertSink.Entry(result,
                                 guards.get(entries.size()), item.item().scope()));
@@ -936,7 +942,15 @@ public final class RuleEngine implements AutoCloseable {
                 .toList();
     }
 
+    // Called when a catalog is installed, under the same state lock as evaluation.
+    // A routed subset or a plugin supplying a live stateVersion still uses its own rules.
+    private void matchConfiguredVersions(List<Rule> catalog) {
+        var ids = catalog.stream().map(Rule::id).collect(java.util.stream.Collectors.toSet());
+        rulesWithConfiguredVersions = ids.equals(stateCompatibilityVersions.keySet()) ? catalog : null;
+    }
+
     private Map<String, String> ruleVersions(List<Rule> rules) {
+        if (rules == rulesWithConfiguredVersions) return stateCompatibilityVersions;
         Map<String, String> versions = new java.util.LinkedHashMap<>();
         for (Rule rule : rules) {
             if (rule == null) continue;
@@ -1245,6 +1259,7 @@ public final class RuleEngine implements AutoCloseable {
         stateLock.lock();
         try {
             List<Rule> old = rulesRef.getAndSet(replacement);
+            matchConfiguredVersions(replacement);
             ruleCircuits.clear();
             routingMismatches.clear();
             old.forEach(Rule::close);
@@ -1296,6 +1311,7 @@ public final class RuleEngine implements AutoCloseable {
             routingDimensions = prepared.routingDimensions;
             ruleDefinitions = prepared.ruleDefinitions;
             rulesRef.set(replacement);
+            matchConfiguredVersions(replacement);
             // Transfer the compiled stateless rules; this never-started shell has
             // no worker/resources to close and must not close shared alert sinks.
             prepared.rulesRef.set(List.of());

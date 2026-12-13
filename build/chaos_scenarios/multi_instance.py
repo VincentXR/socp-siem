@@ -48,12 +48,24 @@ def scenario_multi_instance(ctx, token, count, rebalance_cycles=1):
     if len(urls) != 3:
         raise RuntimeError("multi_instance requires exactly three Detection instance URLs")
 
-    source_baseline = ctx.wait_for(
-        lambda: (snapshot if (snapshot := ctx.kafka_snapshot(ctx.CANONICAL_TOPIC, ctx.ROUTER_GROUP))
-                 and snapshot["lag"] == 0 else None),
-        timeout=240, interval=3)
+    first_lag = None
+    last_lag = None
+
+    def source_drained():
+        nonlocal first_lag, last_lag
+        snapshot = ctx.kafka_snapshot(ctx.CANONICAL_TOPIC, ctx.ROUTER_GROUP)
+        if snapshot:
+            last_lag = snapshot["lag"]
+            if first_lag is None:
+                first_lag = last_lag
+            if last_lag == 0:
+                return snapshot
+        return None
+
+    source_baseline = ctx.wait_for(source_drained, timeout=240, interval=3)
     if source_baseline is None:
-        raise RuntimeError("canonical router group did not drain before multi-instance oracle")
+        raise RuntimeError("canonical router group did not drain before multi-instance oracle "
+                           f"(first observed lag={first_lag}, last observed lag={last_lag})")
 
     baseline = ctx.wait_for(
         lambda: (snapshot if (snapshot := ctx.kafka_snapshot()) and snapshot["lag"] == 0 else None),

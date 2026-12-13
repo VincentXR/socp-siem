@@ -122,6 +122,40 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
                 org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyString());
     }
 
+    @Test void exhaustedScanSkipsUnattemptedBacklogWithGenericRetryLimit() throws Exception {
+        jdbc.execute("""
+                insert into t_ingestion_outbox (id,tenant_id,event_id,routing_key,payload,status,attempts,
+                                                next_attempt_at,created_at,updated_at)
+                select 'fresh-'||i,'tenant-a','fresh-'||i,'key-'||i,'{}','PENDING',0,now(),now(),now()
+                from generate_series(1,5000) i
+                """);
+        jdbc.execute("analyze t_ingestion_outbox");
+        String sql = IngestionOutboxRepository.class.getMethod("markExhaustedBatch", int.class,
+                        String.class, java.time.Instant.class, int.class).getAnnotation(Query.class).value()
+                .replace(":maxAttempts", "$1").replace(":batchSize", "$2")
+                .replace(":now", "now()").replace(":reason", "'exhausted'");
+        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("set plan_cache_mode=force_generic_plan");
+                try {
+                    statement.execute("prepare exhausted_scan(integer,integer) as " + sql);
+                    try (var rows = statement.executeQuery(
+                            "explain (analyze,buffers) execute exhausted_scan(12,100)")) {
+                        var plan = new StringBuilder();
+                        while (rows.next()) plan.append(rows.getString(1)).append('\n');
+                        assertTrue(plan.toString().contains("idx_ingestion_outbox_pending_retry"), plan.toString());
+                    } finally {
+                        statement.execute("deallocate exhausted_scan");
+                    }
+                } finally {
+                    statement.execute("reset plan_cache_mode");
+                }
+            }
+            return null;
+        });
+        assertEquals(5000, repository.countPending());
+    }
+
     @Test void fencedCompletionUsesIdentityIndexWhenStatusStatisticsAreStale() throws Exception {
         jdbc.execute("insert into t_ingestion_outbox "
                 + "(id, tenant_id, event_id, routing_key, payload, status, attempts, next_attempt_at, created_at, updated_at) "
@@ -284,6 +318,15 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
             assertTrue(dueIndex.contains("(status, next_attempt_at, sequence_no, id) INCLUDE (tenant_id, routing_key)"), dueIndex);
             assertTrue(jdbc.queryForObject("select indisvalid and indisready from pg_index "
                     + "where indexrelid='selector_upgrade.idx_ingestion_outbox_due_covering'::regclass", Boolean.class));
+
+            Flyway.configure().dataSource(jdbcUrl(), "socp", "socp-test")
+                    .schemas("selector_upgrade").locations("classpath:db/migration").target("27").load().migrate();
+            assertEquals(before, jdbc.queryForList("select * from selector_upgrade.t_ingestion_outbox order by id"));
+            for (String name : List.of("terminal_admin", "retention_time", "lease_time", "pending_age")) {
+                assertTrue(jdbc.queryForObject("select indisvalid and indisready and indpred is not null "
+                        + "from pg_index where indexrelid=cast(? as regclass)", Boolean.class,
+                        "selector_upgrade.idx_ingestion_outbox_" + name), name);
+            }
         } finally {
             jdbc.execute("drop schema selector_upgrade cascade");
         }
@@ -394,9 +437,7 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         // Model retained, vacuumed history rather than a just-created heap;
         // visibility information lets PostgreSQL cost the covering index.
         vacuumFixture(true);
-        String sql = IngestionOutboxRepository.class
-                .getMethod("findDueOrderedFallback", java.time.Instant.class)
-                .getAnnotation(Query.class).value()
+        String sql = IngestionOutboxSelectionImpl.orderedPrefixesSql(true)
                 .replace(":now", "timestamp '2026-09-01 00:00:00'");
         String plan = String.join("\n", jdbc.query("EXPLAIN (ANALYZE, BUFFERS) " + sql,
                 (row, index) -> row.getString(1)));
@@ -408,6 +449,8 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         assertTrue(execution.find(), plan);
         assertTrue(Double.parseDouble(execution.group(1)) < 2_000, plan);
 
+        assertTrue(repository.findDueIndependentHeads(BASE).isEmpty(),
+                "partial head discovery must not fetch payloads the publisher discards");
         var heads = repository.findDueOrderedBatch(BASE);
         assertEquals(16, heads.size());
         assertEquals("history-10001", heads.getFirst().getId());
@@ -490,9 +533,7 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
             // Visibility can be current while ANALYZE still reports no pending
             // rows. This made the old unordered covering index win before LIMIT.
             vacuumFixture(false);
-            String sql = IngestionOutboxRepository.class
-                    .getMethod("findDueOrderedFallback", java.time.Instant.class)
-                    .getAnnotation(Query.class).value()
+            String sql = IngestionOutboxSelectionImpl.orderedPrefixesSql(true)
                     .replace(":now", "timestamp '2026-09-01'");
             String plan = String.join("\n", jdbc.query("EXPLAIN (ANALYZE, BUFFERS) " + sql,
                     (row, index) -> row.getString(1)));
@@ -511,7 +552,8 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
                 assertFalse(preparedPlan.contains("Seq Scan on t_ingestion_outbox "), preparedPlan);
                 assertFalse(preparedPlan.contains("JIT:"), preparedPlan);
             }
-            for (String preparedPlan : explainPreparedSelectorPlans("findDueIndependentHeads")) {
+            for (String preparedPlan : explainPreparedSelectorPlans(IngestionOutboxRepository.class
+                    .getMethod("findDueIndependentHeads", java.time.Instant.class).getAnnotation(Query.class).value())) {
                 assertTrue(preparedPlan.contains("Index Only Scan using idx_ingestion_outbox_due_covering"), preparedPlan);
                 assertFalse(preparedPlan.contains("Seq Scan on t_ingestion_outbox "), preparedPlan);
                 assertFalse(preparedPlan.contains("JIT:"), preparedPlan);
@@ -526,13 +568,10 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
     }
 
     private List<String> explainPreparedSelectorPlans() throws Exception {
-        return explainPreparedSelectorPlans("findDueOrderedFallback");
+        return explainPreparedSelectorPlans(IngestionOutboxSelectionImpl.orderedPrefixesSql(true));
     }
 
-    private List<String> explainPreparedSelectorPlans(String method) throws Exception {
-        String sql = IngestionOutboxRepository.class
-                .getMethod(method, java.time.Instant.class)
-                .getAnnotation(Query.class).value();
+    private List<String> explainPreparedSelectorPlans(String sql) throws Exception {
         var types = new java.util.ArrayList<String>();
         var values = new java.util.ArrayList<String>();
         while (sql.contains(":now")) {
@@ -649,6 +688,130 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         assertEquals(200, repository.findDueOrderedBatch(BASE).size());
     }
 
+    @Test void fallbackMatchesAllKeyHeadsAcrossTheSeekBoundary() {
+        // Overlapping key names across two tenants, tied sequences, delayed heads
+        // and a processing fence exercise both sides of the 64-key boundary.
+        jdbc.update("""
+                insert into t_ingestion_outbox
+                    (id, tenant_id, event_id, routing_key, payload, status, attempts, sequence_no,
+                     next_attempt_at, created_at, updated_at)
+                select 'e-'||n, 'tenant-'||(n % 2), 'e-'||n, 'k-'||(n % 75), '{}',
+                       case when n = 141 then 'PROCESSING' else 'PENDING' end, 0, n / 300,
+                       case when n = 146 then timestamp '2026-09-02' else timestamp '2026-09-01' end,
+                       timestamp '2026-09-01', timestamp '2026-09-01'
+                from generate_series(0, 599) n
+                """);
+        String reference = IngestionOutboxSelectionImpl.orderedPrefixesSql(false)
+                .replace(":now", "timestamp '2026-09-01'");
+        var expected = jdbc.query(reference, (row, index) -> row.getString("id"));
+        assertEquals(200, expected.size());
+        assertEquals(expected, repository.findDueOrderedFallback(BASE).stream()
+                .map(row -> row.getId()).toList());
+    }
+
+    private void verifyOutboxPlansUnderRls() throws Exception {
+        String sql = IngestionOutboxSelectionImpl.orderedPrefixesSql(true).replace(":now", "$1");
+        var root = java.nio.file.Path.of("").toAbsolutePath();
+        while (root != null && !java.nio.file.Files.exists(root.resolve("infra/postgres/tenant-rls.sql"))) {
+            root = root.getParent();
+        }
+        org.junit.jupiter.api.Assertions.assertNotNull(root);
+        try (var connection = java.sql.DriverManager.getConnection(jdbcUrl(), "socp", "socp-test");
+             var statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            try {
+                statement.execute(java.nio.file.Files.readString(root.resolve("infra/postgres/tenant-rls.sql")));
+                statement.execute("create role outbox_worker nosuperuser nobypassrls");
+                statement.execute("grant select on t_ingestion_outbox, t_ingestion_outbox_payload to outbox_worker");
+                statement.execute("grant update on t_ingestion_outbox to outbox_worker");
+                statement.execute("set local role outbox_worker");
+                statement.execute("set local socp.tenant_id = '*'");
+                statement.execute("prepare scoped_heads(timestamptz) as " + sql);
+                String window = IngestionOutboxRepository.class.getMethod("findDueIndependentHeads", java.time.Instant.class)
+                        .getAnnotation(Query.class).value().replace(":now", "$1");
+                statement.execute("prepare scoped_window(timestamptz) as " + window);
+                for (String mode : List.of("force_generic_plan", "force_custom_plan")) {
+                    statement.execute("set local plan_cache_mode = " + mode);
+                    try (var rows = statement.executeQuery("explain (analyze, buffers, format json) "
+                            + "execute scoped_window('2026-09-01')")) {
+                        assertTrue(rows.next());
+                        var plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(rows.getString(1)).get(0).get("Plan");
+                        assertEquals(0, plan.path("Actual Rows").asInt(), "32 route keys cannot fill an independent page");
+                        assertBoundedPlanRows(plan, 400);
+                    }
+                    try (var rows = statement.executeQuery("explain (analyze, buffers, format json) "
+                            + "execute scoped_heads('2026-09-01')")) {
+                        assertTrue(rows.next());
+                        var plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(rows.getString(1))
+                                .get(0).get("Plan");
+                        assertEquals(200, plan.path("Actual Rows").asInt());
+                        assertBoundedPlanRows(plan, 2048);
+                        assertTrue(plan.findParents("Alias").stream().anyMatch(scan ->
+                                "remainder".equals(scan.path("Alias").asText())
+                                        && scan.path("Actual Loops").asInt() == 0),
+                                "32 routing keys must never start the range scan beyond key 64: " + plan);
+                        for (String alias : List.of("p", "member")) {
+                            assertTrue(plan.findParents("Index Cond").stream().anyMatch(probe -> {
+                                String condition = probe.path("Index Cond").asText();
+                                return alias.equals(probe.path("Alias").asText()) && condition.contains("routing_key")
+                                        && condition.contains("tenant_id");
+                            }), "missing scoped routing-key probe for " + alias + ": " + plan);
+                        }
+                    }
+                }
+                statement.execute("set local socp.tenant_id = 'other-tenant'");
+                try (var rows = statement.executeQuery("execute scoped_heads('2026-09-01')")) {
+                    assertFalse(rows.next(), "other tenants must not see the pending queue");
+                }
+                statement.execute("set local socp.tenant_id = 'tenant-a'");
+                verifyScopedReceiptProbes(statement);
+                statement.execute("update t_ingestion_outbox set status='PROCESSING', claim_token='owner', "
+                        + "processing_key=concat(tenant_id, ':', routing_key) where id='deep-100001'");
+                String follower = ReflectionTestUtils.invokeMethod(IngestionOutboxBatchService.class, "postgresFollowerClaimSql", 1, 1);
+                try (var explain = connection.prepareStatement("explain (analyze, buffers, format json) " + follower)) {
+                    var now = java.sql.Timestamp.from(BASE);
+                    Object[] params = {"deep-100033", "deep-100001", "tenant-a", "owner", "owner",
+                            "owner", now, now, "deep-100033", "tenant-a", 12, now};
+                    for (int i = 0; i < params.length; i++) explain.setObject(i + 1, params[i]);
+                    try (var rows = explain.executeQuery()) {
+                        assertTrue(rows.next());
+                        var plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(rows.getString(1));
+                        assertTrue(plan.findParents("Index Cond").stream().anyMatch(probe ->
+                                "anchor".equals(probe.path("Alias").asText())
+                                        && probe.path("Index Cond").asText().contains("deep-100001")
+                                        && List.of("pk_t_ingestion_outbox", "uk_ingestion_outbox_id_tenant")
+                                                .contains(probe.path("Index Name").asText())
+                                        && probe.path("Actual Loops").asInt() == 1), "unbounded RLS anchor lookup: " + plan);
+                    }
+                }
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
+
+    private void verifyScopedReceiptProbes(java.sql.Statement statement) throws Exception {
+        String sql = IngestionOutboxSelection.POSTGRES_RECEIPTS.replace(":tenantId", "$1").replace(":eventIds", "$2");
+        statement.execute("prepare scoped_receipts(varchar, varchar[]) as " + sql);
+        var ids = java.util.stream.IntStream.rangeClosed(100001, 100200)
+                .mapToObj(n -> "'deep-" + n + "'").collect(java.util.stream.Collectors.joining(","));
+        for (String mode : List.of("force_generic_plan", "force_custom_plan")) {
+            statement.execute("set local plan_cache_mode = " + mode);
+            try (var rows = statement.executeQuery("explain (analyze, buffers, format json) "
+                    + "execute scoped_receipts('tenant-a', array[" + ids + "])")) {
+                assertTrue(rows.next());
+                var plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(rows.getString(1)).get(0).get("Plan");
+                assertEquals(200, plan.path("Actual Rows").asInt());
+                assertTrue(plan.findParents("Index Cond").stream().anyMatch(probe -> {
+                    String bounds = probe.path("Index Cond").asText();
+                    return bounds.contains("tenant_id") && bounds.contains("event_id");
+                }), "runtime receipt lookup must bind both identity columns: " + plan);
+                assertTrue(plan.path("Shared Hit Blocks").asLong() + plan.path("Shared Read Blocks").asLong() < 4000,
+                        "a 200-ID replay must not read the whole tenant: " + plan);
+            }
+        }
+    }
+
     private static void assertBoundedPlanRows(com.fasterxml.jackson.databind.JsonNode node, long limit) {
         if (node.isObject() && node.has("Actual Rows")) {
             long rows = node.get("Actual Rows").asLong() * node.get("Actual Loops").asLong();
@@ -670,9 +833,7 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
                 from generate_series(?, ?) as n order by n
                 """, start, start + 9999);
         vacuumFixture(true);
-        String sql = IngestionOutboxRepository.class
-                .getMethod("findDueOrderedFallback", java.time.Instant.class)
-                .getAnnotation(Query.class).value()
+        String sql = IngestionOutboxSelectionImpl.orderedPrefixesSql(true)
                 .replace(":now", "timestamp '2026-09-01 00:00:00'");
         System.out.println("Deep outbox estimated plan:\n" + String.join("\n", jdbc.query("EXPLAIN " + sql,
                 (row, index) -> row.getString(1))));
@@ -687,6 +848,11 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         var elapsed = java.util.regex.Pattern.compile("Execution Time: ([0-9.]+) ms").matcher(plan);
         assertTrue(elapsed.find(), plan);
         assertTrue(Double.parseDouble(elapsed.group(1)) < 2_000, plan);
+        var actualPlan = jdbc.queryForObject("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, String.class);
+        var planRoot = new com.fasterxml.jackson.databind.ObjectMapper().readTree(actualPlan).get(0).get("Plan");
+        assertBoundedPlanRows(planRoot, 2048);
+        verifyOutboxPlansUnderRls();
+
         var selected = repository.findDueOrderedBatch(BASE);
         assertEquals(200, selected.size());
         assertEquals("deep-100001", selected.getFirst().getId());
@@ -715,18 +881,18 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         assertEquals(new java.util.HashSet<>(firstIds),
                 first.stream().map(row -> row.getId()).collect(java.util.stream.Collectors.toSet()));
         assertTrue(repository.findDueOrderedBatch(BASE).isEmpty(), "processing heads must block every successor");
-        String followerSql = ReflectionTestUtils.invokeMethod(IngestionOutboxBatchService.class, "followerClaimSql", 1, 1);
+        String followerSql = ReflectionTestUtils.invokeMethod(IngestionOutboxBatchService.class, "postgresFollowerClaimSql", 1, 1);
         String followerPlan = transaction.execute(status -> {
             status.setRollbackOnly();
             return String.join("\n", jdbc.queryForList("EXPLAIN (ANALYZE, BUFFERS) " + followerSql, String.class,
+                    "deep-100033", "deep-100001", "tenant-a", "first-owner", "first-owner",
                     "first-owner", java.sql.Timestamp.from(BASE), java.sql.Timestamp.from(BASE),
-                    "deep-100033", "tenant-a", 12, java.sql.Timestamp.from(BASE),
-                    "deep-100001", "first-owner", "first-owner", "deep-100033"));
+                    "deep-100033", "tenant-a", 12, java.sql.Timestamp.from(BASE)));
         });
         System.out.println("Deep outbox follower-claim plan:\n" + followerPlan);
         assertTrue((followerPlan.contains("pk_t_ingestion_outbox") || followerPlan.contains("uk_ingestion_outbox_id_tenant")), followerPlan);
-        assertTrue(followerPlan.contains("ux_ingestion_outbox_processing_key"),
-                "the anchor must use its unique lease lookup rather than scanning tenant/status:\n" + followerPlan);
+        assertTrue(followerPlan.lines().anyMatch(line -> line.contains("Index Cond:") && line.contains("deep-100001")),
+                "the anchor must probe its unique ID before validating lease ownership:\n" + followerPlan);
         assertEquals(32, batches.markAcknowledged(first, "first-owner", BASE));
         assertEquals("deep-100033", repository.findDueOrderedBatch(BASE).getFirst().getId());
         var nextIds = java.util.stream.IntStream.rangeClosed(100033, 100064)
@@ -743,11 +909,11 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         assertEquals(200, batches.claimOrderedPrefixes(prefix, "bulk-prefix-owner", 12, BASE).size());
         assertEquals(1L, jdbc.queryForObject("select coalesce(sum(calls), 0) from pg_stat_statements "
                         + "where query like ? and query like ?", Long.class,
-                "update t_ingestion_outbox e set status=%", "%from t_ingestion_outbox anchor%"),
+                "with boundaries as materialized%", "%from t_ingestion_outbox anchor%"),
                 "a prefix must execute one server-side follower update, not one per row");
         assertEquals(168L, jdbc.queryForObject("select coalesce(sum(rows), 0) from pg_stat_statements "
                         + "where query like ? and query like ?", Long.class,
-                "update t_ingestion_outbox e set status=%", "%from t_ingestion_outbox anchor%"));
+                "with boundaries as materialized%", "%from t_ingestion_outbox anchor%"));
     }
 
     @Test void staleStatusStatisticsCannotTurnPrefixClaimsIntoHistoryScans() throws Exception {
@@ -784,12 +950,16 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
                         from generate_series(?, ?) n order by n
                         """, start, start + 4999);
             }
-            String selector = IngestionOutboxRepository.class.getMethod("findDueOrderedFallback", java.time.Instant.class)
-                    .getAnnotation(Query.class).value().replace(":now", "timestamp '2026-09-01'");
-            String selectorPlan = String.join("\n", jdbc.queryForList("EXPLAIN " + selector, String.class));
-            assertEquals(3, selectorPlan.lines().filter(line -> line.contains("Index Cond:")
-                    && line.contains("status") && line.contains("tenant_id") && line.contains("routing_key")).count(),
-                    "key membership, cutoff and ownership probes must bound active states:\n" + selectorPlan);
+            String selector = IngestionOutboxSelectionImpl.orderedPrefixesSql(true).replace(":now", "timestamp '2026-09-01'");
+            var selectorPlan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(
+                    jdbc.queryForObject("EXPLAIN (FORMAT JSON) " + selector, String.class));
+            for (String alias : List.of("member", "blocker")) {
+                assertTrue(selectorPlan.findParents("Index Cond").stream().anyMatch(probe -> {
+                    String condition = probe.path("Index Cond").asText();
+                    return alias.equals(probe.path("Alias").asText()) && condition.contains("status")
+                            && condition.contains("tenant_id =") && condition.contains("routing_key =");
+                }), "missing scoped index probe for " + alias + ": " + selectorPlan);
+            }
             var selected = repository.findDueOrderedBatch(BASE);
             var heads = new java.util.LinkedHashMap<String, com.socp.search.config.domain.IngestionOutboxEvent>();
             selected.forEach(row -> heads.putIfAbsent(row.getRoutingKey(), row));
@@ -817,8 +987,13 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
             List<com.socp.search.config.domain.IngestionOutboxEvent> followers,
             List<com.socp.search.config.domain.IngestionOutboxEvent> heads) throws Exception {
         String sql = ReflectionTestUtils.invokeMethod(IngestionOutboxBatchService.class,
-                "followerClaimSql", followers.size(), heads.size());
+                "postgresFollowerClaimSql", followers.size(), heads.size());
         var values = new java.util.ArrayList<String>();
+        followers.forEach(row -> values.add("'" + row.getId().replace("'", "''") + "'"));
+        heads.forEach(row -> values.add("'" + row.getId().replace("'", "''") + "'"));
+        values.add("'tenant-a'");
+        values.add("'first-owner'");
+        values.add("'first-owner'");
         values.add("'first-owner'");
         values.add("timestamp '2026-09-01'");
         values.add("timestamp '2026-09-01'");
@@ -826,10 +1001,6 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
         values.add("'tenant-a'");
         values.add("12");
         values.add("timestamp '2026-09-01'");
-        heads.forEach(row -> values.add("'" + row.getId().replace("'", "''") + "'"));
-        values.add("'first-owner'");
-        values.add("'first-owner'");
-        followers.forEach(row -> values.add("'" + row.getId().replace("'", "''") + "'"));
         for (int i = 1; i <= values.size(); i++) {
             sql = sql.replaceFirst("\\?", java.util.regex.Matcher.quoteReplacement("$" + i));
         }
