@@ -114,19 +114,32 @@ public class IngestionOutboxBatchService {
         // earlier row ineligible while a later row is claimed from an old snapshot.
         var eligible = lockEligibleFollowers(connection, followers, tenant, maxAttempts, now);
         if (eligible.isEmpty()) return List.of();
+        boolean postgres = "PostgreSQL".equals(connection.getMetaData().getDatabaseProductName());
+        String sql = postgres ? postgresFollowerClaimSql(eligible.size(), heads.size())
+                : followerClaimSql(eligible.size(), heads.size());
         int updated;
-        try (var statement = connection.prepareStatement(followerClaimSql(eligible.size(), heads.size()))) {
-            statement.setString(1, token);
-            statement.setTimestamp(2, Timestamp.from(now));
-            statement.setTimestamp(3, Timestamp.from(now));
-            int parameter = bindIds(statement, 4, eligible);
+        try (var statement = connection.prepareStatement(sql)) {
+            int parameter = 1;
+            if (postgres) {
+                parameter = bindIds(statement, parameter, eligible);
+                parameter = bindIds(statement, parameter, heads);
+                statement.setString(parameter++, tenant);
+                statement.setString(parameter++, token);
+                statement.setString(parameter++, token);
+            }
+            statement.setString(parameter++, token);
+            statement.setTimestamp(parameter++, Timestamp.from(now));
+            statement.setTimestamp(parameter++, Timestamp.from(now));
+            parameter = bindIds(statement, parameter, eligible);
             statement.setString(parameter++, tenant);
             statement.setInt(parameter++, maxAttempts);
             statement.setTimestamp(parameter++, Timestamp.from(now));
-            parameter = bindIds(statement, parameter, heads);
-            statement.setString(parameter++, token);
-            statement.setString(parameter++, token);
-            bindIds(statement, parameter, eligible);
+            if (!postgres) {
+                parameter = bindIds(statement, parameter, heads);
+                statement.setString(parameter++, token);
+                statement.setString(parameter++, token);
+                bindIds(statement, parameter, eligible);
+            }
             updated = statement.executeUpdate();
         }
         if (updated < 0 || updated > eligible.size()) throw new java.sql.SQLException("ambiguous prefix claim receipt");
@@ -181,17 +194,53 @@ public class IngestionOutboxBatchService {
         return followers.stream().filter(event -> eligible.contains(event.getId())).toList();
     }
 
+    private static String postgresFollowerClaimSql(int followers, int heads) {
+        // Every eligible row is locked. For each owned head the first pending
+        // row outside that set blocks its entire suffix. Find it once per key.
+        return """
+                with boundaries as materialized (
+                    select anchor.tenant_id, anchor.routing_key, first_blocker.sequence_no, first_blocker.id
+                    from t_ingestion_outbox anchor
+                    left join lateral (
+                        select b.sequence_no, b.id from t_ingestion_outbox b
+                        where b.tenant_id=anchor.tenant_id and b.routing_key=anchor.routing_key
+                          and coalesce(b.status,'') <> 'PUBLISHED' and b.status=(select cast('PENDING' as varchar))
+                          and b.id not in (%s)
+                        order by b.sequence_no, b.id limit 1
+                    ) first_blocker on true
+                    where anchor.id in (%s)
+                      and case when anchor.tenant_id=? and anchor.status='PROCESSING'
+                          and anchor.processing_key=concat(concat(anchor.tenant_id, ':'), anchor.routing_key)
+                          then anchor.claim_token else null end=?
+                      and not exists (select 1 from t_ingestion_outbox blocker
+                          where blocker.tenant_id=anchor.tenant_id and blocker.routing_key=anchor.routing_key
+                            and coalesce(blocker.status,'') <> 'PUBLISHED'
+                            and blocker.status=(select cast('PROCESSING' as varchar))
+                            and (blocker.claim_token is null or blocker.claim_token<>?) offset 0)
+                )
+                update t_ingestion_outbox e set status='PROCESSING', claim_token=?,
+                    processing_key=null, updated_at=?, claimed_at=?, attempts=attempts+1
+                from boundaries b
+                where e.id in (%s)
+                  and case when e.tenant_id=? and e.status='PENDING' then 1 else 0 end=1
+                  and e.attempts<? and e.next_attempt_at<=?
+                  and e.tenant_id=b.tenant_id and e.routing_key=b.routing_key
+                  and (b.id is null or (e.sequence_no,e.id)<(b.sequence_no,b.id))
+                """.formatted(placeholders(followers), placeholders(heads), placeholders(followers));
+    }
+
     private static String followerClaimSql(int followers, int heads) {
         // One server UPDATE sees the entire locked set. An omitted or ineligible
         // pending predecessor still blocks its suffix. Probe the unique lease
-        // key before checking anchor metadata, even while status statistics lag.
+        // key before checking anchor metadata. A scalar lookup keeps the computed
+        // key indexable when the runtime tenant policy is enforced.
         return "update t_ingestion_outbox e set status='PROCESSING', claim_token=?, "
                 + "processing_key=null, updated_at=?, claimed_at=?, attempts=attempts+1 "
                 + "where e.id in (" + placeholders(followers) + ") "
                 + "and case when e.tenant_id=? and e.status='PENDING' then 1 else 0 end=1 "
                 + "and e.attempts<? and e.next_attempt_at<=? "
                 + "and exists (select 1 from t_ingestion_outbox anchor "
-                + "where anchor.processing_key=concat(concat(e.tenant_id, ':'), e.routing_key) "
+                + "where anchor.processing_key=(select concat(concat(e.tenant_id, ':'), e.routing_key)) "
                 + "and case when anchor.id in (" + placeholders(heads) + ") "
                 + "and anchor.tenant_id=e.tenant_id and anchor.routing_key=e.routing_key "
                 + "and anchor.status='PROCESSING' then anchor.claim_token else null end=? offset 0) "

@@ -144,19 +144,19 @@ public class IngestPipeline {
                 // this also keeps dependency failures visible in collector
                 // resource metrics without classifying them as parse skips.
                 bump(perCollector, defaultCollector, 0, 0, 0, bytes, 0, 0);
-                String sourceId;
+                IngestSourceContext source;
                 try {
-                    var source = normalizer.sourceContext(raw, defaultCollector);
-                    sourceId = source != null && source.resolved() ? source.sourceId() : null;
+                    source = normalizer.sourceContext(raw, defaultCollector);
                 } catch (RuntimeException lookupFailure) {
                     throw new PersistenceFailure(lookupFailure);
                 }
+                String sourceId = source != null && source.resolved() ? source.sourceId() : null;
                 if (sourceId != null) bump(perSource, sourceId, 0, 0, 0, bytes, 0, 0);
                 IngestEventNormalizer.NormalizedEvent normalized;
                 try {
                     String stableId = idempotencyKey == null ? null
                             : stableBatchIdentity(idempotencyKey, currentLine, raw, defaultCollector);
-                    normalized = normalizer.normalize(raw, defaultCollector, stableId, lookups);
+                    normalized = normalizer.normalizeResolved(raw, defaultCollector, stableId, lookups, source);
                 } catch (IngestParseException invalidLine) {
                     parseFailed++;
                     try {
@@ -170,7 +170,7 @@ public class IngestPipeline {
                         // trailing whitespace, so a repaired parser can be
                         // replayed against the bytes the collector sent.
                         parseFailures.record(line, defaultCollector,
-                                normalizer.parserVersion(raw, defaultCollector),
+                                normalizer.parserVersion(source),
                                 invalidLine.getMessage(), failureIdentity);
                         quarantined++;
                     } catch (RuntimeException quarantineFailure) {

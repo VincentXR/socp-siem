@@ -3,8 +3,13 @@ package com.socp.detect.web.persistence.entity;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
+import jakarta.persistence.Transient;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
+
+import org.springframework.data.domain.Persistable;
 
 import java.time.Instant;
 
@@ -18,7 +23,20 @@ import java.time.Instant;
         @Index(name = "idx_detection_route_outbox_delivery",
                 columnList = "delivery_topic,delivery_partition,delivery_offset")
 })
-public class DetectionRouteOutboxEntity {
+public class DetectionRouteOutboxEntity implements Persistable<String> {
+
+    // Source positions and delivery IDs are assigned before insertion.
+    // A competing insert must replay the committed receipt, never merge over its state.
+    @Transient
+    private boolean newEntity = true;
+
+    @Override
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public boolean isNew() { return newEntity; }
+
+    @PostLoad
+    @PostPersist
+    void markPersisted() { newEntity = false; }
 
     @Id
     @Column(name = "delivery_id", length = 64)
@@ -126,6 +144,10 @@ public class DetectionRouteOutboxEntity {
         this.createdAt = now;
         this.updatedAt = now;
     }
+
+    @Override
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public String getId() { return deliveryId; }
 
     public String getDeliveryId() { return deliveryId; }
     public Long getSequenceNo() { return sequenceNo; }

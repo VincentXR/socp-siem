@@ -900,11 +900,11 @@ class IngestionOutboxPublisherTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         when(producer.isEnabled()).thenReturn(true);
         when(repository.findDueOrderedBatch(any(Instant.class))).thenReturn(List.of());
-        when(repository.countByStatus("PENDING")).thenReturn(827L);
-        when(repository.findOldestCreatedAtByStatus("PENDING"))
+        when(repository.countPending()).thenReturn(827L);
+        when(repository.findOldestPendingCreatedAt())
                 .thenReturn(Instant.now().minusSeconds(120));
-        when(repository.countByStatus("DEAD")).thenReturn(3L);
-        when(repository.findOldestUpdatedAtByStatus("DEAD"))
+        when(repository.countDead()).thenReturn(3L);
+        when(repository.findOldestDeadUpdatedAt())
                 .thenReturn(Instant.now().minusSeconds(300));
         publisher = new IngestionOutboxPublisher(repository, producer, registry,
                 1, 12, 60_000L, 100, 2);
@@ -935,8 +935,8 @@ class IngestionOutboxPublisherTest {
         when(producer.isEnabled()).thenReturn(true);
         when(repository.markExhaustedBatch(anyInt(), anyString(), any(Instant.class), eq(100)))
                 .thenThrow(new IllegalStateException("database unavailable"));
-        when(repository.countByStatus("PENDING")).thenReturn(11L);
-        when(repository.countByStatus("DEAD")).thenReturn(2L);
+        when(repository.countPending()).thenReturn(11L);
+        when(repository.countDead()).thenReturn(2L);
         publisher = new IngestionOutboxPublisher(repository, producer, registry,
                 1, 12, 60_000L, 100, 2);
 
@@ -961,7 +961,7 @@ class IngestionOutboxPublisherTest {
         when(repository.claim(any(), any(), anyInt(), anyInt(), anyString())).thenReturn(1);
         when(producer.sendAndAwait(any(), any(), any())).thenReturn(true);
         when(repository.markPublished(any(), any(), anyString())).thenReturn(1);
-        when(repository.countByStatus("PENDING")).thenThrow(new IllegalStateException("metrics query failed"));
+        when(repository.countPending()).thenThrow(new IllegalStateException("metrics query failed"));
         publisher = new IngestionOutboxPublisher(repository, producer, registry, 1, 12, 60_000, 100, 1);
 
         publisher.publish();

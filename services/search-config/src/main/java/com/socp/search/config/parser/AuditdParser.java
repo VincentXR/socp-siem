@@ -10,7 +10,7 @@ import java.util.Map;
  * 把 audit 专有字段（exe/comm/uid/pid/a0..）映射到 canonical：
  * process.name / process.pid / process.command_line / user.name / event.action。
  */
-public final class AuditdParser implements EventParser {
+public final class AuditdParser implements JsonObjectParser {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -30,6 +30,11 @@ public final class AuditdParser implements EventParser {
         } catch (Exception e) {
             return null;
         }
+        return parseObject(obj);
+    }
+
+    @Override
+    public Map<String, String> parseObject(Map<String, Object> obj) {
         // auditd 特征：有 type 且为审计事件类型，或含 exe/comm/pid 等 audit 键
         boolean hasAuditType = obj.containsKey("type")
                 && String.valueOf(obj.get("type")).matches("(EXECVE|PATH|PROCTITLE|SYSCALL|AUDIT|USER_CMD).*");

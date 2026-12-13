@@ -12,7 +12,7 @@ import java.util.Locale;
  * 映射到 canonical：event.code(rule) / event.message(output) / event.severity(priority) /
  * process.name / process.command_line / user.name / host.name / container.id（自定义）。
  */
-public final class FalcoParser implements EventParser {
+public final class FalcoParser implements JsonObjectParser {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -32,6 +32,11 @@ public final class FalcoParser implements EventParser {
         } catch (Exception e) {
             return null;
         }
+        return parseObject(obj);
+    }
+
+    @Override
+    public Map<String, String> parseObject(Map<String, Object> obj) {
         boolean isFalco = obj.containsKey("rule") && (obj.containsKey("output") || obj.containsKey("priority"));
         if (!isFalco) {
             return null;
