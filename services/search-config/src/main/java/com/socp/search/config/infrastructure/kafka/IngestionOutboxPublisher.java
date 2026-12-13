@@ -213,7 +213,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
     public void publish() {
         if (stopping.get()) return;
         if (!producer.isEnabled()) {
-            updateBacklogMetrics(0, Instant.now(), true);
+            updateBacklogMetrics(0, Instant.now(), false);
             return;
         }
         if (!activeDrain.compareAndSet(false, true)) return;

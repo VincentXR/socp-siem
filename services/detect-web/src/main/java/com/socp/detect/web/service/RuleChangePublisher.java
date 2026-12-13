@@ -119,11 +119,11 @@ public class RuleChangePublisher {
         if (!workerRole()) {
             // The API process may append rule-change outbox rows, but only a
             // worker is allowed to drain them to Kafka.
-            refreshBacklog(true);
+            refreshBacklog(false);
             return;
         }
         if (!enabled) {
-            refreshBacklog(true);
+            refreshBacklog(false);
             return;
         }
         if (!activeDrain.compareAndSet(false, true)) return;
