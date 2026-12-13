@@ -53,8 +53,14 @@ most 2,000,000 unique events including warmup, with benign hosts distributed acr
 `SOCP_LOAD_BENIGN_HOSTS` (default 4,096) routing keys. Requests carry at most 200 events,
 with four sending workers, eight outstanding requests, and duplicate replay.
 On macOS hosts without `/proc` or cgroups, resource monitoring falls back to
-`vm_stat` and `ps` counters (`memorySource: darwin-vmstat`).
-Threshold entities use reserved, non-overlapping blocks in 198.18.0.0/15.
+`vm_stat` and `ps` counters (`memorySource: darwin-vmstat`) for the host. The
+Docker VM running the middleware is guarded separately at 87.5% of its own
+memory cap (`dockerVm`), and its kernel OOM-kill counter feeds the OOM guard;
+the run fails closed if no running container exposes the VM's `/proc`.
+Threshold entities use reserved, non-overlapping blocks in 198.18.0.0/15, each
+sized to the mode's full event budget plus batch-rounding headroom (20,480
+addresses for capacity runs, so a report directory holds six capacity
+reservations).
 Keep the report directory across repeated runs to reserve earlier blocks.
 The declared backlog guard is `max(1000, targetEPS * 5)` records; the end-of-stage
 drain limit remains 15 seconds. A failed stage stops escalation. Exact identity

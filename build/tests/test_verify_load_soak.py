@@ -134,9 +134,24 @@ class LoadSoakTest(unittest.TestCase):
             "Pages purgeable:                           100.\n"
         )
 
+        # The Docker VM is capped at 8 GiB on a 16 GiB host; the first container
+        # lacks cat, so the probe falls through to the next running one.
+        vm_proc = (
+            "MemTotal:        8388608 kB\n"
+            "MemAvailable:     524288 kB\n"
+            "nr_free_pages 1000\n"
+            "oom_kill 2\n"
+        )
+
         def run(cmd, **kwargs):
             if cmd[0] == "sysctl":
                 return SimpleNamespace(stdout="17179869184\n")
+            if cmd[:2] == ["docker", "ps"]:
+                return SimpleNamespace(returncode=0, stdout="distroless\npostgres\n")
+            if cmd[:3] == ["docker", "exec", "distroless"]:
+                return SimpleNamespace(returncode=126, stdout="")
+            if cmd[:3] == ["docker", "exec", "postgres"]:
+                return SimpleNamespace(returncode=0, stdout=vm_proc)
             return SimpleNamespace(stdout=vm_stat)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -144,12 +159,29 @@ class LoadSoakTest(unittest.TestCase):
             cgroup, proc = base / "cgroup", base / "proc"
             cgroup.mkdir()
             proc.mkdir()
-            with patch.object(PROBE.subprocess, "run", side_effect=run):
+            with patch.object(PROBE.subprocess, "run", side_effect=run), \
+                    patch.object(PROBE, "docker_vm_container", None):
                 result = PROBE.memory_snapshot(cgroup, proc)
+                self.assertEqual(PROBE.docker_vm_container, "postgres")
             self.assertEqual(result["memorySource"], "darwin-vmstat")
             self.assertEqual(result["memoryLimitBytes"], 17179869184)
             self.assertEqual(result["workingSetBytes"], 17179869184 - 4500 * 16384)
-            self.assertEqual(result["memoryEvents"]["oom_kill"], 0)
+            self.assertEqual(result["memoryEvents"]["oom_kill"], 2)
+            self.assertEqual(result["dockerVm"], {
+                "memoryLimitBytes": 8 * 1024**3, "workingSetBytes": 15 * 1024**3 // 2})
+            self.assertGreater(result["dockerVm"]["workingSetBytes"],
+                               result["dockerVm"]["memoryLimitBytes"] * 0.875)
+
+    def test_darwin_memory_fails_closed_without_docker_vm_counters(self):
+        def run(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"]:
+                return SimpleNamespace(returncode=0, stdout="distroless\n")
+            return SimpleNamespace(returncode=126, stdout="")
+
+        with patch.object(PROBE.subprocess, "run", side_effect=run), \
+                patch.object(PROBE, "docker_vm_container", None):
+            with self.assertRaises(RuntimeError):
+                PROBE.docker_vm_memory()
 
     def test_darwin_process_cpu_parses_ps_time_formats_and_spaced_names(self):
         listing = (
@@ -177,6 +209,23 @@ class LoadSoakTest(unittest.TestCase):
             last = PROBE.event(499995)[0]["src_ip"]
             self.assertNotEqual(first, last)
             self.assertIn(ipaddress.ip_address(last), ipaddress.ip_network("198.18.0.0/15"))
+
+    def test_capacity_block_reserves_every_address_in_the_event_budget(self):
+        import ipaddress
+        size = PROBE.threshold_block_size("capacity")
+        self.assertEqual(PROBE.threshold_block_size("pressure"), 1000)
+        blocks = PROBE.available_ip_blocks([], size)
+        self.assertGreaterEqual(len(blocks), 2)
+        last_threshold = PROBE.CAPACITY_MAX_EVENTS - 1
+        self.assertGreaterEqual(last_threshold % 100, 95)
+        with patch.object(PROBE, "ip_base", blocks[0]):
+            first_run_last = ipaddress.ip_address(PROBE.event(last_threshold)[0]["src_ip"])
+        with patch.object(PROBE, "ip_base", blocks[1]):
+            second_run_first = ipaddress.ip_address(PROBE.event(95)[0]["src_ip"])
+        self.assertLess(first_run_last, second_run_first)
+        with patch.object(PROBE, "ip_base", blocks[-1]):
+            final = ipaddress.ip_address(PROBE.event(last_threshold)[0]["src_ip"])
+        self.assertIn(final, ipaddress.ip_network("198.18.0.0/15"))
 
     def test_benign_host_cardinality_spreads_routing_keys(self):
         with patch.object(PROBE, "RUN", "load-test"), patch.object(PROBE, "BENIGN_HOSTS", 4096):

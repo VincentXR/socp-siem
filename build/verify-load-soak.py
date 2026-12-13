@@ -66,6 +66,17 @@ OUT = None
 db = None
 memory_limit = 0
 working_set_limit = 0
+docker_vm_memory_limit = None
+docker_vm_working_set_limit = None
+docker_vm_container = None
+# Every 100th ID advances the threshold address, so a run's address span is its
+# event budget divided by this stride.
+THRESHOLD_EVENTS_PER_ADDRESS = 100
+# Per-stage batch rounding can emit up to one trailing batch (~200 events) per
+# stage across warmup plus 5 stages; reserve extra addresses for capacity runs.
+CAPACITY_IP_BLOCK_HEADROOM = 480
+SOAK_MAX_EVENTS = 100000
+CAPACITY_MAX_EVENTS = 2000000
 http_clients = threading.local()
 
 
@@ -88,10 +99,65 @@ class LoopbackRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request, fp, code, message, headers, new_url)
 
 
+def _read_docker_vm_proc(cid):
+    result = subprocess.run(
+        ["docker", "exec", cid, "cat", "/proc/meminfo", "/proc/vmstat"],
+        capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode != 0:
+        return None
+    info, vmstat = {}, {}
+    for line in result.stdout.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            if value.split()[-1:] == ["kB"]:
+                info[key] = int(value.split()[0]) * 1024
+        elif len(line.split()) == 2:
+            key, value = line.split()
+            vmstat[key] = value
+    if "MemTotal" not in info or "MemAvailable" not in info or "oom_kill" not in vmstat:
+        return None
+    return {
+        "memoryLimitBytes": info["MemTotal"],
+        "workingSetBytes": info["MemTotal"] - info["MemAvailable"],
+        "oomKill": int(vmstat["oom_kill"]),
+    }
+
+
+def docker_vm_memory():
+    """Docker Desktop and colima run the Compose middleware inside a Linux VM
+    whose memory cap can be far below host RAM. Containers share the VM
+    kernel's /proc, so any running container reports VM-wide MemTotal and
+    MemAvailable plus the kernel's cumulative OOM-kill counter."""
+    global docker_vm_container
+    cached = docker_vm_container
+    if cached:
+        counters = _read_docker_vm_proc(cached)
+        if counters is not None:
+            return counters
+    listing = subprocess.run(
+        ["docker", "ps", "-q"], capture_output=True, text=True, timeout=10
+    )
+    running = listing.stdout.split() if listing.returncode == 0 else []
+    for cid in running:
+        if cid == cached:
+            continue
+        counters = _read_docker_vm_proc(cid)
+        if counters is not None:
+            docker_vm_container = cid
+            return counters
+    docker_vm_container = None
+    raise RuntimeError(
+        "Docker VM memory counters are unavailable; macOS load runs require "
+        "the Compose middleware running in Docker"
+    )
+
+
 def darwin_memory_snapshot():
     """macOS has no /proc or cgroup counters; vm_stat reclaimable pages stand in
-    for MemAvailable. No cumulative OOM counter exists, so that guard reads 0
-    and killed services surface through the health-failure guard instead."""
+    for MemAvailable on the host, where the Java services run. Middleware runs
+    in the Docker VM, whose own memory budget and OOM counter are guarded
+    separately because host RAM can exceed the VM limit."""
     total = int(subprocess.run(
         ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=True
     ).stdout)
@@ -106,13 +172,18 @@ def darwin_memory_snapshot():
             pages[key.strip()] = int(value.strip().rstrip("."))
     available = page * sum(pages.get(key, 0) for key in (
         "Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
+    vm_memory = docker_vm_memory()
     return {
         "memorySource": "darwin-vmstat",
         "memoryLimitBytes": total,
         "cgroupMemoryBytes": None,
         "workingSetBytes": total - available,
         "memoryStat": {},
-        "memoryEvents": {"oom_kill": 0},
+        "memoryEvents": {"oom_kill": vm_memory["oomKill"]},
+        "dockerVm": {
+            "memoryLimitBytes": vm_memory["memoryLimitBytes"],
+            "workingSetBytes": vm_memory["workingSetBytes"],
+        },
     }
 
 
@@ -315,7 +386,9 @@ def load_plan(args):
     capacity = args.mode == "capacity"
     # Capacity mode measures the tuned single-node chain into the 10k-EPS class;
     # the event budget still bounds the disposable fixture's total volume.
-    max_eps, max_events, max_seconds = (12000, 2000000, 120) if capacity else (100, 100000, 600)
+    max_eps, max_events, max_seconds = (
+        (12000, CAPACITY_MAX_EVENTS, 120) if capacity else (100, SOAK_MAX_EVENTS, 600)
+    )
     if (
         not 60 <= args.seconds <= max_seconds
         or not 1 <= len(stages) <= 5
@@ -343,13 +416,22 @@ def lag_limit(name):
     return max(1000, int(name.split("-")[1]) * 5) if name.startswith("capacity-") else 1000
 
 
+def threshold_block_size(mode):
+    """Reserve the full address span of the mode's event budget (plus batch
+    rounding headroom in capacity mode) so a later run in the same report
+    directory cannot reuse addresses emitted earlier."""
+    if mode == "capacity":
+        return -(-CAPACITY_MAX_EVENTS // THRESHOLD_EVENTS_PER_ADDRESS) + CAPACITY_IP_BLOCK_HEADROOM
+    return -(-SOAK_MAX_EVENTS // THRESHOLD_EVENTS_PER_ADDRESS)
+
+
 def available_ip_blocks(used, block_size):
     return [base for base in range(0, 131072 - block_size + 1, block_size)
             if all(base + block_size <= start or start + size <= base for start, size in used)]
 
 
 def initialize(args):
-    global P, GW, OS, INGEST, COLLECTOR, CREDENTIAL, METRICS, started_at, ip_base, ip_block_size, RUN, OUT, db, memory_limit, working_set_limit
+    global P, GW, OS, INGEST, COLLECTOR, CREDENTIAL, METRICS, started_at, ip_base, ip_block_size, RUN, OUT, db, memory_limit, working_set_limit, docker_vm_memory_limit, docker_vm_working_set_limit
     if not args.allow_local_fixture:
         raise ValueError("explicit --allow-local-fixture is required")
     load_plan(args)
@@ -385,7 +467,7 @@ def initialize(args):
         raise ValueError("report directory must remain inside the repository")
     P.mkdir(parents=True, exist_ok=True)
     started_at = time.time()
-    ip_block_size = 8192 if args.mode == "capacity" else 1000
+    ip_block_size = threshold_block_size(args.mode)
     used = {
         (config["thresholdIpBase"], config.get("thresholdIpBlockSize", 1000))
         for p in P.glob("load-*/config.json")
@@ -409,8 +491,14 @@ def initialize(args):
     db.execute(
         "create table events(id text primary key, phase text, n integer, kind text, host text, msg text, src_ip text, ack integer default 0, submitted real, received real)"
     )
-    memory_limit = memory_snapshot()["memoryLimitBytes"]
+    initial_memory = memory_snapshot()
+    memory_limit = initial_memory["memoryLimitBytes"]
     working_set_limit = int(memory_limit * 0.875)
+    docker_vm = initial_memory.get("dockerVm")
+    docker_vm_memory_limit = docker_vm["memoryLimitBytes"] if docker_vm else None
+    docker_vm_working_set_limit = (
+        int(docker_vm_memory_limit * 0.875) if docker_vm_memory_limit is not None else None
+    )
 
 
 def record_acknowledgement(connection, result):
@@ -542,7 +630,9 @@ def event(n):
         "benign": f"bounded telemetry heartbeat {ident}",
     }[kind]
     ip = (
-        f"198.{18 + (ip_base + n // 100) // 65536}.{((ip_base + n // 100) // 256) % 256}.{(ip_base + n // 100) % 256}"
+        f"198.{18 + (ip_base + n // THRESHOLD_EVENTS_PER_ADDRESS) // 65536}."
+        f"{((ip_base + n // THRESHOLD_EVENTS_PER_ADDRESS) // 256) % 256}."
+        f"{(ip_base + n // THRESHOLD_EVENTS_PER_ADDRESS) % 256}"
         if kind == "threshold"
         else None
     )
@@ -723,6 +813,17 @@ def monitor():
             if sample["workingSetBytes"] > working_set_limit:
                 guard_reason.append(
                     "Working set exceeds 87.5 percent of host/cgroup budget"
+                )
+                guard.set()
+            docker_vm = sample.get("dockerVm")
+            vm_limit = (
+                docker_vm_working_set_limit
+                if docker_vm_working_set_limit is not None
+                else int(docker_vm["memoryLimitBytes"] * 0.875) if docker_vm else None
+            )
+            if docker_vm and vm_limit is not None and docker_vm["workingSetBytes"] > vm_limit:
+                guard_reason.append(
+                    "Working set exceeds 87.5 percent of Docker VM budget"
                 )
                 guard.set()
             if any((n["free"] / n["total"] < 0.15 for n in sample["opensearch"])):
@@ -1362,6 +1463,8 @@ def main():
                 "selectedSoakEPS": args.eps if args.mode == "soak" else None,
                 "workingSetLimitBytes": working_set_limit,
                 "hostMemoryLimitBytes": memory_limit,
+                "dockerVmMemoryLimitBytes": docker_vm_memory_limit,
+                "dockerVmWorkingSetLimitBytes": docker_vm_working_set_limit,
                 "thresholdIpBase": ip_base,
                 "thresholdIpBlockSize": ip_block_size,
                 "capacityBacklogSeconds": 5 if args.mode == "capacity" else None,
