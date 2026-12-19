@@ -1,7 +1,8 @@
 # Dependency audit operations
 
 The `Dependency Audit` workflow scans the Java reactor and frontend dependencies.
-It runs weekly, manually, and for PR changes to its own workflow, Java report
+It runs weekly on Wednesdays at 10:15 UTC (after NIST's weekday overnight feed
+publication window), manually, and for PR changes to its own workflow, Java report
 verifier/tests, or suppression file. The separate Change CI dependency review
 continues to check dependency-manifest changes.
 

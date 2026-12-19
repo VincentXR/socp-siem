@@ -244,6 +244,7 @@ class DependencyCheckRuntimeGraphTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", java)
         self.assertNotIn("if-no-files-found: ignore", java)
         self.assertNotIn("secrets.NVD_API_KEY", java)
+        self.assertIn('cron: "15 10 * * 3"', workflow)
 
 
 if __name__ == "__main__":
