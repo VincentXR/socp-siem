@@ -122,6 +122,66 @@ class IngestionOutboxClaimPostgresTest extends IngestionOutboxClaimPersistenceTe
                 org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyString());
     }
 
+    @Test void competingHeadRowLockIsSkippedWithoutWaitingForStatementTimeout() throws Exception {
+        for (int i = 0; i < 3; i++) insert(0, "key-locked-prefix");
+        for (int i = 0; i < 3; i++) insert(0, "key-open-prefix");
+        var prefixCandidates = repository.findDueOrderedBatch(BASE);
+        var lockedPrefixHead = prefixCandidates.stream()
+                .filter(event -> "key-locked-prefix".equals(event.getRoutingKey()))
+                .findFirst().orElseThrow();
+        var expectedOpenPrefixIds = prefixCandidates.stream()
+                .filter(event -> "key-open-prefix".equals(event.getRoutingKey()))
+                .map(com.socp.search.config.domain.IngestionOutboxEvent::getId).toList();
+        try (var connection = java.sql.DriverManager.getConnection(jdbcUrl(), "socp", "socp-test")) {
+            connection.setAutoCommit(false);
+            try (var lock = connection.prepareStatement("select id from t_ingestion_outbox where id=? for update")) {
+                lock.setString(1, lockedPrefixHead.getId());
+                try (var rows = lock.executeQuery()) {
+                    assertTrue(rows.next());
+                }
+            }
+            long started = System.nanoTime();
+            var claimedPrefix = batches.claimOrderedPrefixes(prefixCandidates, "competing-prefix-owner", 12, BASE);
+            long elapsedMillis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            assertTrue(elapsedMillis < 2_500, "competing prefix claim must skip locked head instead of waiting: " + elapsedMillis + " ms");
+            assertEquals(expectedOpenPrefixIds, claimedPrefix.stream()
+                    .map(com.socp.search.config.domain.IngestionOutboxEvent::getId).toList());
+            assertEquals(3, jdbc.queryForObject(
+                    "select count(*) from t_ingestion_outbox where routing_key='key-locked-prefix' and status='PENDING' and attempts=0",
+                    Integer.class));
+            connection.rollback();
+        }
+
+        jdbc.update("delete from t_ingestion_outbox");
+        insert(0, "key-locked-independent");
+        insert(0, "key-open-independent");
+        var independentCandidates = repository.findDueOrderedBatch(BASE);
+        var lockedIndependent = independentCandidates.stream()
+                .filter(event -> "key-locked-independent".equals(event.getRoutingKey()))
+                .findFirst().orElseThrow();
+        var openIndependent = independentCandidates.stream()
+                .filter(event -> "key-open-independent".equals(event.getRoutingKey()))
+                .findFirst().orElseThrow();
+        try (var connection = java.sql.DriverManager.getConnection(jdbcUrl(), "socp", "socp-test")) {
+            connection.setAutoCommit(false);
+            try (var lock = connection.prepareStatement("select id from t_ingestion_outbox where id=? for update")) {
+                lock.setString(1, lockedIndependent.getId());
+                try (var rows = lock.executeQuery()) {
+                    assertTrue(rows.next());
+                }
+            }
+            long started = System.nanoTime();
+            var claimedIndependent = batches.claimIndependent(independentCandidates, "competing-ind-owner", 12, BASE);
+            long elapsedMillis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            assertTrue(elapsedMillis < 2_500, "competing independent claim must skip locked head instead of waiting: " + elapsedMillis + " ms");
+            assertEquals(List.of(openIndependent.getId()), claimedIndependent.stream()
+                    .map(com.socp.search.config.domain.IngestionOutboxEvent::getId).toList());
+            assertEquals("PENDING", jdbc.queryForObject(
+                    "select status from t_ingestion_outbox where id=?", String.class, lockedIndependent.getId()));
+            connection.rollback();
+        }
+    }
+
     @Test void exhaustedScanSkipsUnattemptedBacklogWithGenericRetryLimit() throws Exception {
         jdbc.execute("""
                 insert into t_ingestion_outbox (id,tenant_id,event_id,routing_key,payload,status,attempts,

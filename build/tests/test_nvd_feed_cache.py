@@ -22,7 +22,7 @@ class NvdFeedCacheTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.directory = self.root / "feeds"
         self.raw = b'{"vulnerabilities":[{"cve":{"id":"CVE-2012-1234"}}]}'
         self.compressed = gzip.compress(self.raw)
@@ -230,9 +230,14 @@ class NvdFeedCacheTest(unittest.TestCase):
 
     def test_stale_or_future_modified_metadata_is_rejected(self):
         for offset in (timedelta(days=-2), timedelta(hours=1)):
-            self.meta = self.metadata(timestamp=(datetime.now(timezone.utc) + offset).isoformat())
-            with self.subTest(offset=offset), self.assertRaises(FEEDS.FeedError):
+            timestamp = (datetime.now(timezone.utc) + offset).isoformat()
+            self.meta = self.metadata(timestamp=timestamp)
+            with self.subTest(offset=offset), self.assertRaises(FEEDS.FeedError) as raised:
                 self.stage(["modified"], attempts=1)
+            cause = str(raised.exception.__cause__)
+            self.assertIn("NVD modified metadata is stale or future dated", cause)
+            self.assertIn(f"lastModifiedDate={timestamp}", cause)
+            self.assertIn("ageHours=", cause)
             self.assertFalse(self.directory.exists())
 
     def test_file_url_retains_literal_placeholder_and_rejects_modified_parent(self):

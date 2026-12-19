@@ -59,14 +59,18 @@ public class IngestionOutboxBatchService {
                         .thenComparing(IngestionOutboxEvent::getId)).toList();
         entityManager.flush();
         return entityManager.unwrap(org.hibernate.Session.class).doReturningWork(connection -> {
+            // Skip heads currently locked by a competing publisher transaction so
+            // multi-replica cohorts partition work without waiting on statement_timeout.
+            var unlocked = lockUnlockedPendingHeads(connection, ordered, tenant, maxAttempts, now);
+            if (unlocked.isEmpty()) return List.of();
             // Preserve the same predecessor, attempt and processing-key fences as
             // the single-row path. Sort lease keys before taking row/index locks.
             try (var statement = connection.prepareStatement(CLAIM_SQL)) {
-                for (IngestionOutboxEvent event : ordered) {
+                for (IngestionOutboxEvent event : unlocked) {
                     bindClaim(statement, event, tenant, token, maxAttempts, now);
                     statement.addBatch();
                 }
-                return acknowledgedClaims(statement, ordered);
+                return acknowledgedClaims(statement, unlocked);
             }
         });
     }
@@ -84,14 +88,17 @@ public class IngestionOutboxBatchService {
         ordered.forEach(event -> heads.putIfAbsent(event.getRoutingKey(), event));
         entityManager.flush();
         return entityManager.unwrap(org.hibernate.Session.class).doReturningWork(connection -> {
+            var unlockedHeads = lockUnlockedPendingHeads(connection, List.copyOf(heads.values()), tenant, maxAttempts, now);
+            if (unlockedHeads.isEmpty()) return List.of();
             List<IngestionOutboxEvent> claimedHeads;
             try (var statement = connection.prepareStatement(CLAIM_SQL)) {
-                for (var head : heads.values()) {
+                for (var head : unlockedHeads) {
                     bindClaim(statement, head, tenant, token, maxAttempts, now);
                     statement.addBatch();
                 }
-                claimedHeads = acknowledgedClaims(statement, List.copyOf(heads.values()));
+                claimedHeads = acknowledgedClaims(statement, unlockedHeads);
             }
+            if (claimedHeads.isEmpty()) return List.of();
             var anchors = new java.util.HashMap<String, String>();
             claimedHeads.forEach(event -> anchors.put(event.getRoutingKey(), event.getId()));
             var followers = ordered.stream().filter(event -> anchors.containsKey(event.getRoutingKey())
@@ -166,6 +173,35 @@ public class IngestionOutboxBatchService {
             }
         }
         return List.copyOf(claimed);
+    }
+
+    private static List<IngestionOutboxEvent> lockUnlockedPendingHeads(java.sql.Connection connection,
+            List<IngestionOutboxEvent> heads, String tenant, int maxAttempts, Instant now) throws java.sql.SQLException {
+        var candidates = new HashMap<String, IngestionOutboxEvent>();
+        heads.forEach(event -> candidates.put(event.getId(), event));
+        var unlocked = new HashSet<String>();
+        String sql = "select id, routing_key, attempts from t_ingestion_outbox "
+                + "where id in (" + placeholders(heads.size()) + ") "
+                + "and case when tenant_id=? and status='PENDING' then 1 else 0 end=1 "
+                + "and attempts<? and next_attempt_at<=? "
+                + "order by routing_key, id for update skip locked";
+        try (var statement = connection.prepareStatement(sql)) {
+            int parameter = bindIds(statement, 1, heads);
+            statement.setString(parameter++, tenant);
+            statement.setInt(parameter++, maxAttempts);
+            statement.setTimestamp(parameter, Timestamp.from(now));
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    var event = candidates.get(rows.getString("id"));
+                    if (event != null
+                            && event.getRoutingKey().equals(rows.getString("routing_key"))
+                            && event.getAttempts() == rows.getInt("attempts")) {
+                        unlocked.add(event.getId());
+                    }
+                }
+            }
+        }
+        return heads.stream().filter(event -> unlocked.contains(event.getId())).toList();
     }
 
     private static List<IngestionOutboxEvent> lockEligibleFollowers(java.sql.Connection connection,

@@ -320,7 +320,11 @@ def stage_feeds(directory, feed_names=None, *, fetch=None, attempts=3, retry_del
                     if name == "modified":
                         age = datetime.now(timezone.utc) - metadata["timestamp"]
                         if age < -timedelta(minutes=5) or age > timedelta(hours=24):
-                            raise FeedError("NVD modified metadata is stale or future dated")
+                            raise FeedError(
+                                "NVD modified metadata is stale or future dated "
+                                f"(lastModifiedDate={metadata['lastModifiedDate']}, "
+                                f"ageHours={age.total_seconds() / 3600:.2f})"
+                            )
                     resume = (retained_fingerprint == metadata_fingerprint and retained_bytes is not None
                               and payload.is_file() and payload.stat().st_size == retained_bytes)
                     if not resume:

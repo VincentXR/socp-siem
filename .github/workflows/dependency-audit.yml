@@ -13,7 +13,10 @@ on:
       - config/dependency-check-suppressions.xml
   workflow_dispatch:
   schedule:
-    - cron: "15 3 * * 1"
+    # Run mid-week after NIST's daily overnight feed publication window
+    # (~06:00-08:05 UTC) instead of Monday 03:15 UTC (Sunday 22:15 EST),
+    # preserving the strict 24-hour fail-closed modified-feed freshness gate.
+    - cron: "15 10 * * 3"
 
 permissions:
   contents: read

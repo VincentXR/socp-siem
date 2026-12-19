@@ -355,6 +355,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
             publishedIds.addAll(deliverOrdered(candidates, deadline, blockedKeys));
             return;
         }
+        if (claimed.isEmpty()) return;
         var started = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
         var receipts = new java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>>();
         var acknowledged = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
@@ -436,6 +437,7 @@ public class IngestionOutboxPublisher implements IngestionPublicationTrigger {
             publishedIds.addAll(deliverOrdered(candidates, deadline, blockedKeys));
             return;
         }
+        if (claimed.isEmpty()) return;
         var acknowledged = new java.util.ArrayList<IngestionOutboxEvent>();
         var receipts = new java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>>();
         var publicationStarted = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
